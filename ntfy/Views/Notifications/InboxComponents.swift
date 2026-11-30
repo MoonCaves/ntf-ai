@@ -295,6 +295,152 @@ private struct TruncationKey: PreferenceKey {
     static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }
 
+/// Single-pass line-capped body text with "Show more" on iOS 16+.
+/// Measures capped vs uncapped heights and a hidden "Show more" sizing probe during
+/// `Layout.sizeThatFits` on Frame 1 so long messages never resize on a second pass after scrolling
+/// into view (#75). The real interactive `Button` is only mounted when `truncated` is true, so
+/// non-truncated messages never expose an invisible "Show more" button to VoiceOver or keyboard focus.
+@available(iOS 16.0, *)
+private struct CappedBodyWithShowMoreLayout: Layout {
+    let spacing: CGFloat
+    let reportedTruncated: Bool
+    let onTruncationChange: (Bool) -> Void
+
+    struct Cache {
+        var width: CGFloat = -1
+        var isTruncated = false
+        var cappedHeight: CGFloat = 0
+        var buttonSize: CGSize = .zero
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    private func measure(width: CGFloat, subviews: Subviews, cache: inout Cache) {
+        let cappedSize = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil))
+        let fullSize = subviews[1].sizeThatFits(ProposedViewSize(width: width, height: nil))
+        let truncated = fullSize.height > cappedSize.height + 1
+        cache.width = width
+        cache.isTruncated = truncated
+        cache.cappedHeight = cappedSize.height
+        if truncated {
+            let probeSize = subviews[2].sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if subviews.count >= 4 {
+                let btnSize = subviews[3].sizeThatFits(ProposedViewSize(width: width, height: nil))
+                cache.buttonSize = CGSize(
+                    width: max(probeSize.width, btnSize.width),
+                    height: max(probeSize.height, btnSize.height)
+                )
+            } else {
+                cache.buttonSize = probeSize
+            }
+        } else {
+            cache.buttonSize = .zero
+        }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard subviews.count >= 3 else { return .zero }
+        let width = proposal.width ?? 320
+        measure(width: width, subviews: subviews, cache: &cache)
+        if cache.isTruncated {
+            return CGSize(width: width, height: cache.cappedHeight + spacing + cache.buttonSize.height)
+        } else {
+            return CGSize(width: width, height: cache.cappedHeight)
+        }
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard subviews.count >= 3 else { return }
+        if abs(cache.width - bounds.width) > 0.5 {
+            measure(width: bounds.width, subviews: subviews, cache: &cache)
+        }
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            proposal: ProposedViewSize(width: bounds.width, height: cache.cappedHeight)
+        )
+        subviews[1].place(at: bounds.origin, proposal: .zero)
+        subviews[2].place(at: bounds.origin, proposal: .zero)
+        if subviews.count >= 4 {
+            if cache.isTruncated {
+                subviews[3].place(
+                    at: CGPoint(x: bounds.minX, y: bounds.minY + cache.cappedHeight + spacing),
+                    proposal: ProposedViewSize(width: cache.buttonSize.width, height: cache.buttonSize.height)
+                )
+            } else {
+                subviews[3].place(at: CGPoint(x: bounds.minX, y: bounds.maxY), proposal: .zero)
+            }
+        }
+        let detected = cache.isTruncated
+        if detected != reportedTruncated {
+            DispatchQueue.main.async {
+                onTruncationChange(detected)
+            }
+        }
+    }
+}
+
+/// Renders capped message body text and shows "Show more" only when it actually overflows `lines`.
+struct CardBodyText: View {
+    let text: AttributedString
+    let lines: Int
+    let disabled: Bool
+    let onShowMore: () -> Void
+    var onShowMoreMountedChange: ((Bool) -> Void)? = nil
+    @State private var truncated = false
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            CappedBodyWithShowMoreLayout(
+                spacing: 4,
+                reportedTruncated: truncated,
+                onTruncationChange: { truncated = $0 }
+            ) {
+                Text(text)
+                    .font(.body)
+                    .foregroundColor(.primary)
+                    .lineLimit(lines)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(text)
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .hidden()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                Text(String(localized: "Show more"))
+                    .font(.subheadline.weight(.semibold))
+                    .hidden()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                if truncated {
+                    Button(String(localized: "Show more"), action: onShowMore)
+                        .disabled(disabled)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(InboxColor.ink)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("card-show-more")
+                        .onAppear { onShowMoreMountedChange?(true) }
+                        .onDisappear { onShowMoreMountedChange?(false) }
+                }
+            }
+            .clipped()
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                LineCappedText(text: text, lines: lines, truncated: $truncated)
+                if truncated {
+                    Button(String(localized: "Show more"), action: onShowMore)
+                        .disabled(disabled)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(InboxColor.ink)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("card-show-more")
+                        .onAppear { onShowMoreMountedChange?(true) }
+                        .onDisappear { onShowMoreMountedChange?(false) }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Answers
 
 /// Where a message's buttons stand for this device: being sent, just sent, answered, or failed.
@@ -1229,7 +1375,6 @@ struct MessageCard: View {
     var heldUnread = false
     let open: (_ focusReply: Bool) -> Void
     var onCopy: () -> Void = {}
-    @State private var truncated = false
     @State private var browserURL: URL?
 
     private var display: MessageDisplay { notification.display }
@@ -1267,17 +1412,7 @@ struct MessageCard: View {
             }
             .padding(.top, showsTopic ? CardSpacing.afterSource : 0)
             if !display.body.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    LineCappedText(text: display.cardBody, lines: 8, truncated: $truncated)
-                    if truncated {
-                        Button(String(localized: "Show more")) { open(false) }
-                            .disabled(editing)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(InboxColor.ink)
-                            .buttonStyle(.borderless)
-                            .accessibilityIdentifier("card-show-more")
-                    }
-                }
+                CardBodyText(text: display.cardBody, lines: 8, disabled: editing) { open(false) }
             }
             if notification.encryptionState == .unencrypted {
                 Label(String(localized: "Not encrypted"), systemImage: "lock.open")
