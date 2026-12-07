@@ -39,16 +39,25 @@ struct ActionExecutor {
         answer: AnswerKey? = nil,
         repeatable: Bool = false,
         answerLog: AnswerLog = .shared,
+        store: Store = .shared,
+        onAnswerSuccess: (() -> Void)? = nil,
         completion: @escaping () -> Void = {}
     ) -> Progress {
         let execution = Progress(totalUnitCount: 1)
         var action = action
         if let replyText {
-            guard let reply = BannerReply.httpAction(for: action, text: replyText) else {
-                completion()
+            switch prepareReplyAction(for: action, text: replyText, replyToSequence: answer?.sequence,
+                                      questionBaseUrl: baseUrl, store: store, credentialStore: credentialStore) {
+            case .success(let prepared):
+                action = prepared
+            case .failure(let error):
+                if !error.userMessage.isEmpty {
+                    notifyActionResult(action, success: false, detail: error.userMessage, completion: completion)
+                } else {
+                    completion()
+                }
                 return execution
             }
-            action = reply
         }
         Log.d(tag, "Executing user action", action.id)
         guard registerTap(actionId: action.id) else {
@@ -79,11 +88,22 @@ struct ActionExecutor {
                 answerLog.begin(answer, actionId: action.id)
                 let label = action.label, text = replyText
                 report = { ok in
-                    answerLog.record(answer, AnswerEntry(kind: text == nil ? .tap : .reply, label: label, text: text, at: Date(), ok: ok),
-                                     repeatable: repeatable)
+                    let record = {
+                        if ok {
+                            onAnswerSuccess?()
+                            if !repeatable {
+                                store.notificationRemover(SequenceRemoval(baseUrl: answer.baseUrl, topic: answer.topic, sequence: answer.sequence))
+                            }
+                        }
+                        answerLog.record(answer, AnswerEntry(kind: text == nil ? .tap : .reply, label: label, text: text, at: Date(), ok: ok),
+                                         repeatable: repeatable)
+                    }
+                    if Thread.isMainThread { record() } else { DispatchQueue.main.async(execute: record) }
                 }
             }
-            http(action, baseUrl: baseUrl, credentialStore: credentialStore, execution: execution, report: report, completion: completion)
+            http(action, baseUrl: baseUrl, credentialStore: credentialStore,
+                 repeatable: repeatable,
+                 execution: execution, report: report, completion: completion)
             return execution
         case "copy":
             if let value = action.value {
@@ -112,19 +132,120 @@ struct ActionExecutor {
         return [notificationId]
     }
     
+    private enum ReplyPrepareError: Error {
+        case invalid
+        case encryptionUnavailable
+        case encryptionFailed
+        case authUnavailable
+
+        var userMessage: String {
+            switch self {
+            case .invalid:
+                return ""
+            case .encryptionUnavailable:
+                return String(localized: "The encryption password is unavailable. Unlock your device or set the topic password again. Nothing was sent.")
+            case .encryptionFailed:
+                return String(localized: "Cannot encrypt the reply. Nothing was sent.")
+            case .authUnavailable:
+                return String(localized: "The server sign-in is unavailable. Unlock your device or sign in again in Settings. Nothing was sent.")
+            }
+        }
+    }
+
+    /// Prepares a synthesized `reply-v1` HTTP action: encrypts with the topic key on encrypted
+    /// subscriptions (failing closed if unavailable), attaches `re-<sequence>`, and scopes saved
+    /// server `Authorization` strictly to a destination on the question's own server. The publisher
+    /// picks the destination, so a question on one server never carries the login of another
+    /// server the person follows (REVIEW-ROUND2 S-B). Publisher-supplied `http` buttons never go
+    /// through this path and never receive saved login.
+    private static func prepareReplyAction(
+        for action: Action,
+        text: String,
+        replyToSequence: String?,
+        questionBaseUrl: String?,
+        store: Store,
+        credentialStore: CredentialStoring
+    ) -> Result<Action, ReplyPrepareError> {
+        guard let url = BannerReply.destination(for: action),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failure(.invalid)
+        }
+        let cleanSeq = replyToSequence?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replyTag = cleanSeq.flatMap { !$0.isEmpty && !$0.contains(where: \.isNewline) ? ProtocolTag.reply(to: $0) : nil }
+
+        var prepared: Action
+        switch store.topicKeyState(forTopicURL: url) {
+        case .notEncrypted:
+            guard let httpAction = BannerReply.httpAction(for: action, text: text, replyToSequence: cleanSeq) else {
+                return .failure(.invalid)
+            }
+            prepared = httpAction
+        case .unavailable:
+            Log.w(tag, "Refusing to send banner reply in plaintext while topic encryption key is unavailable")
+            return .failure(.encryptionUnavailable)
+        case .key(let key):
+            let tags = replyTag.map { [$0] } ?? []
+            let payload = TopicEncryption.payload(message: text, title: "", priority: 3, tags: tags)
+            guard let body = try? TopicEncryption.encrypt(payload, key: key),
+                  body.utf8.count < PublishOptions.maxTextBytes else {
+                Log.e(tag, "Cannot encrypt banner reply; refusing to send unencrypted")
+                return .failure(.encryptionFailed)
+            }
+            var headers = [TopicEncryption.encodingHeaderName: TopicEncryption.encodingHeaderValue]
+            if let replyTag {
+                headers["Tags"] = PublishOptions.header(replyTag)
+            }
+            prepared = Action(id: action.id, action: "http", label: action.label, url: url.absoluteString,
+                              method: "POST", headers: headers, body: body, clear: action.clear)
+        }
+
+        if let subscribedBase = store.subscribedBaseUrl(forTopicURL: url), let questionBaseUrl,
+           normalizeBaseUrl(subscribedBase) == normalizeBaseUrl(questionBaseUrl) {
+            let authHeader: String?
+            let (storedCred, hasAccount) = store.transportLogin(baseUrl: subscribedBase)
+            if let storedCred {
+                authHeader = storedCred.toHeader()
+            } else if hasAccount {
+                return .failure(.authUnavailable)
+            } else {
+                switch credentialStore.readCredential(baseUrl: subscribedBase, username: "") {
+                case .found(let credential):
+                    if case .basic(let user, _) = credential, user.isEmpty {
+                        authHeader = nil
+                    } else {
+                        authHeader = credential.toHeader()
+                    }
+                case .failed:
+                    return .failure(.authUnavailable)
+                case .notFound:
+                    authHeader = nil
+                }
+            }
+            if let authHeader {
+                var headers = prepared.headers ?? [:]
+                let hasAuth = headers.keys.contains { $0.caseInsensitiveCompare("Authorization") == .orderedSame }
+                if !hasAuth {
+                    headers["Authorization"] = authHeader
+                    prepared.headers = headers
+                }
+            }
+        }
+        return .success(prepared)
+    }
+
     private static func http(_ action: Action, baseUrl: String?, credentialStore: CredentialStoring,
-                             execution: Progress, report: @escaping (Bool) -> Void = { _ in }, completion: @escaping () -> Void) {
+                             repeatable: Bool, execution: Progress, report: @escaping (Bool) -> Void = { _ in }, completion: @escaping () -> Void) {
         guard let request = makeHTTPRequest(action, baseUrl: baseUrl, credentialStore: credentialStore) else {
             Log.w(tag, "Unable to execute HTTP action, no or invalid URL", action.id)
             report(false)
             completion()
             return
         }
-        perform(request, action: action, baseUrl: baseUrl, credentialStore: credentialStore, attempt: 1, execution: execution, report: report, completion: completion)
+        perform(request, action: action, baseUrl: baseUrl, credentialStore: credentialStore, repeatable: repeatable, attempt: 1, execution: execution, report: report, completion: completion)
     }
 
     private static func perform(_ request: URLRequest, action: Action, baseUrl: String?,
-                                credentialStore: CredentialStoring, attempt: Int, execution: Progress,
+                                credentialStore: CredentialStoring, repeatable: Bool, attempt: Int, execution: Progress,
                                 report: @escaping (Bool) -> Void = { _ in }, completion: @escaping () -> Void) {
         guard !execution.isCancelled else { report(false); completion(); return }
         let server = cooldownServer(for: request, baseUrl: baseUrl)
@@ -158,7 +279,7 @@ struct ActionExecutor {
             if let delay = retryDelay(response: response, error: error, attempt: attempt) {
                 Log.w(self.tag, "HTTP \(method) action not processed, retrying in \(delay)s")
                 DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
-                    perform(request, action: action, baseUrl: baseUrl, credentialStore: credentialStore, attempt: attempt + 1, execution: execution, report: report, completion: completion)
+                    perform(request, action: action, baseUrl: baseUrl, credentialStore: credentialStore, repeatable: repeatable, attempt: attempt + 1, execution: execution, report: report, completion: completion)
                 }
                 return
             }
@@ -166,13 +287,13 @@ struct ActionExecutor {
             case .success:
                 ServerCooldown.shared.succeeded(server: server, attempt: permit)
                 Log.d(self.tag, "HTTP \(method) action succeeded", response)
-                recordOutcome(actionId: action.id, success: true)
+                recordOutcome(actionId: action.id, success: true, repeatable: repeatable)
                 report(true)
                 notifyActionResult(action, success: true, detail: nil, completion: completion)
             case .failure(let reason):
                 Log.e(self.tag, "HTTP \(method) action failed: \(reason)")
                 report(false)
-                guard recordOutcome(actionId: action.id, success: false) else {
+                guard recordOutcome(actionId: action.id, success: false, repeatable: repeatable) else {
                     Log.d(self.tag, "Keeping the earlier success for this action on screen")
                     completion()
                     return
@@ -219,15 +340,19 @@ struct ActionExecutor {
     private static var lastSuccessByActionId: [String: Date] = [:]
 
     @discardableResult
-    private static func recordOutcome(actionId: String, success: Bool) -> Bool {
+    private static func recordOutcome(actionId: String, success: Bool, repeatable: Bool = false) -> Bool {
         tapLock.lock()
         defer { tapLock.unlock() }
-        return shouldReport(actionId: actionId, success: success, at: Date(), lastSuccesses: &lastSuccessByActionId)
+        return shouldReport(actionId: actionId, success: success, repeatable: repeatable, at: Date(), lastSuccesses: &lastSuccessByActionId)
     }
 
     /// Pure decision for `recordOutcome`: records a success and says whether to show this outcome.
-    static func shouldReport(actionId: String, success: Bool, at now: Date, lastSuccesses: inout [String: Date]) -> Bool {
+    /// Repeatable (non-agent) buttons always report failures rather than hiding them behind an earlier success.
+    static func shouldReport(actionId: String, success: Bool, repeatable: Bool = false, at now: Date, lastSuccesses: inout [String: Date]) -> Bool {
         lastSuccesses = lastSuccesses.filter { now.timeIntervalSince($0.value) < successMemory }
+        if repeatable {
+            return true
+        }
         if success {
             lastSuccesses[actionId] = now
             return true
@@ -282,8 +407,14 @@ struct ActionExecutor {
         baseUrl: String?,
         credentialStore: CredentialStoring = KeychainCredentialStore.shared
     ) -> URLRequest? {
-        guard let actionUrl = action.url, let url = URL(string: actionUrl) else { return nil }
-        let method = action.method ?? "POST"
+        guard let actionUrl = action.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !actionUrl.isEmpty,
+              let url = URL(string: actionUrl),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return nil }
+        let rawMethod = (action.method ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let method = rawMethod.isEmpty ? "POST" : rawMethod
         var request = URLRequest(url: HostedServer.requestURL(url))
         request.httpMethod = method
         action.headers?.forEach { request.setValue($1, forHTTPHeaderField: $0) }
@@ -304,9 +435,7 @@ struct ActionExecutor {
             return .failure(error.localizedDescription)
         }
         guard let http = response as? HTTPURLResponse else {
-            // Non-HTTP (or missing) response with no transport error: nothing to
-            // assess, treat the completed request as a success.
-            return .success
+            return .failure(String(localized: "Unexpected response from server"))
         }
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 429, case .time(let seconds) = RetryDirective.parse(
@@ -325,9 +454,16 @@ struct ActionExecutor {
     /// would leave a permanent extra row in Notification Center for them to clear by hand.
     private static let resultNotificationId = "ntfyActionResult"
 
+    #if DEBUG
+    static var onActionResultForTesting: ((Action, Bool, String?) -> Void)?
+    #endif
+
     /// Posts a local notification so the user sees whether an action succeeded — the
     /// only feedback channel that works from a banner tap, where there is no in-app UI.
     private static func notifyActionResult(_ action: Action, success: Bool, detail: String?, completion: @escaping () -> Void) {
+        #if DEBUG
+        onActionResultForTesting?(action, success, detail)
+        #endif
         let content = UNMutableNotificationContent()
         content.title = success ? "✅ \(action.label)" : String(localized: "⚠️ \(action.label) failed")
         if !success, let detail = detail {

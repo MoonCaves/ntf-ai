@@ -63,6 +63,8 @@ enum PushedMessageResult {
     case acknowledged(Message, questionTitle: String?)
     /// The person's own answer or reply to a question (`re-<sequence>`): recorded, never alerted.
     case answered
+    /// The subscription exists, but persisting the message failed (e.g. SQLite lock contention).
+    case saveFailed
 
     var message: Message? {
         if case .stored(let message) = self { return message }
@@ -143,13 +145,16 @@ extension TopicEncryption {
                 return .object(object)
             }
             message.rawActions = JSONValue.compact(stored)
-        }
-        if let actions = payload.actions {
+            // Derive banner actions per-element so copy actions survive and one unknown or future
+            // action shape never hides the rest.
+            let known = Actions.shared.known(stored)
+            message.actions = known.isEmpty ? nil : known
+        } else if let actions = payload.actions {
             // The server mints action ids, but it never saw these. Derive them from the message id so
             // the app and the extension (separate processes that may both ingest the same message)
             // agree on them — a tapped banner action is resolved by id.
-            message.actions = actions.enumerated().compactMap { index, action in
-                guard ["view", "http"].contains(action.action) else { return nil }
+            let known = actions.enumerated().compactMap { index, action -> Action? in
+                guard Actions.supportedActions.contains(action.action) else { return nil }
                 return Action(
                     id: "\(outer.id)-e2e\(index)",
                     action: action.action,
@@ -158,9 +163,11 @@ extension TopicEncryption {
                     method: action.method,
                     headers: action.headers,
                     body: action.body,
-                    clear: action.clear
+                    clear: action.clear,
+                    value: action.value
                 )
             }
+            message.actions = known.isEmpty ? nil : known
         }
         return message
     }

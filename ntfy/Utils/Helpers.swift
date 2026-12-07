@@ -440,11 +440,111 @@ enum AgentAck {
     }
 }
 
-/// The acks received, in the app group's defaults so the extension and the app share them. Keyed
-/// like `AnswerKey.id`: server, topic and sequence. No Core Data entity, so no migration.
+/// The acks received, shared between the app and its extension via an atomic `SharedStateFile`
+/// guarded by `SharedFileLock` (migrating once from legacy UserDefaults). Keyed like `AnswerKey.id`:
+/// server, topic and sequence. Reads use `SharedStateFile.loadCached()` so main-thread inbox
+/// refreshes do not re-read or re-decode the file on every row lookup.
 final class AckLog: ObservableObject {
-    static let shared = AckLog(defaults: AgentAck.defaults, observesOtherProcesses: true)
+    struct State: Codable {
+        var records: [String: AgentAck.Record] = [:]
+        var answers: [String: AgentAck.SeenAnswer] = [:]
+        var dismissals: [String: AgentAck.SeenDismissal] = [:]
+
+        var isEmpty: Bool { records.isEmpty && answers.isEmpty && dismissals.isEmpty }
+
+        /// One entry per sequence: an entry for another question version replaces it only when it
+        /// isn't older, so a late copy for a question the sequence has since moved past (a retry
+        /// written by the other process, R3 B-2) never takes a newer question's place.
+        static func isStale(_ time: Int64, against current: Int64, sameVersion: Bool) -> Bool {
+            !sameVersion && current > time
+        }
+
+        /// Puts `value` under `key` and drops the oldest past `AckLog.limit`. A new key that would be
+        /// the one dropped is not put at all, and false says nothing changed: another process's kept
+        /// list can hold an entry older than the full file for a long time, and folding it in on
+        /// every read and write must not re-sort, rewrite the file and post each time (R3b-4).
+        static func insert<V>(_ value: V, forKey key: String, into entries: inout [String: V], time: (V) -> Int64) -> Bool {
+            if entries[key] == nil, entries.count >= AckLog.limit,
+               let oldest = entries.values.lazy.map(time).min(), time(value) <= oldest {
+                return false
+            }
+            entries[key] = value
+            if entries.count > AckLog.limit {
+                for old in entries.sorted(by: { time($0.value) < time($1.value) }).prefix(entries.count - AckLog.limit) {
+                    entries.removeValue(forKey: old.key)
+                }
+            }
+            return true
+        }
+
+        /// Keeps the newest ack per question version. False when an ack as new or newer is already there.
+        mutating func merge(_ record: AgentAck.Record, forKey key: String) -> Bool {
+            if let current = records[key], current.version == record.version,
+               current.time > record.time || current.id == record.id {
+                return false
+            }
+            if let current = records[key], Self.isStale(record.time, against: current.time, sameVersion: current.version == record.version) {
+                return false
+            }
+            return Self.insert(record, forKey: key, into: &records, time: \.time)
+        }
+
+        /// For one question version an answer read from an encrypted message outranks a plain one,
+        /// which any topic writer can publish: a plain answer never replaces it, it always replaces a
+        /// plain one. Between answers of the same standing the newest wins.
+        mutating func merge(_ answer: AgentAck.SeenAnswer, forKey key: String) -> Bool {
+            if let current = answers[key], current.version == answer.version, current.id == answer.id
+                || ((current.verified == true) == (answer.verified == true) ? current.time > answer.time
+                                                                              : current.verified == true) {
+                return false
+            }
+            if let current = answers[key], Self.isStale(answer.time, against: current.time, sameVersion: current.version == answer.version) {
+                return false
+            }
+            return Self.insert(answer, forKey: key, into: &answers, time: \.time)
+        }
+
+        /// Keeps the first dismissal per question version.
+        mutating func merge(_ dismissal: AgentAck.SeenDismissal, forKey key: String) -> Bool {
+            if let current = dismissals[key], current.version == dismissal.version
+                || Self.isStale(dismissal.time, against: current.time, sameVersion: false) {
+                return false
+            }
+            return Self.insert(dismissal, forKey: key, into: &dismissals, time: \.time)
+        }
+
+        /// Everything `other` holds, by the same rules. True when anything changed.
+        mutating func absorb(_ other: State) -> Bool {
+            var changed = false
+            for (key, record) in other.records { changed = merge(record, forKey: key) || changed }
+            for (key, answer) in other.answers { changed = merge(answer, forKey: key) || changed }
+            for (key, dismissal) in other.dismissals { changed = merge(dismissal, forKey: key) || changed }
+            return changed
+        }
+    }
+
+    static let shared = AckLog(directory: SharedStateFile<State>.sharedDirectory,
+                               legacyDefaults: AgentAck.defaults,
+                               observesOtherProcesses: true)
+    static let fileName = "agent-acks.v2.json"
     static let defaultsKey = "agentAcks.v1"
+    /// Acks, answers and dismissals whose write to the shared file failed (lock held past its
+    /// timeout, an unreadable file, a failed write). The Core Data save that found them has already
+    /// committed and moved the poll cursor past them, so they are kept here, in the app group's
+    /// defaults where a write doesn't fail, read with the file, and folded into it by the next write
+    /// that succeeds (REVIEW-ROUND2 S-C). Dropping one would leave its question waiting for good.
+    ///
+    /// Each process keeps its own list under its own key (`retryKeyPrefix` + `retryOwner`) and is the
+    /// only one to write or clear it: defaults have no cross-process read-modify-write, so a list
+    /// the app and the extension both rewrote could lose one's entry to the other's write or clear
+    /// (R3 B-3). Every process reads every list, and any successful write folds them all in.
+    static let retryKeyPrefix = "agentAcks.retry.v2."
+    /// The processes that write acks: the app and its extensions, by bundle id's last part.
+    static let retryOwners = ["app", "ntfyNSE", "ntfyShare"]
+    static let processRetryOwner: String = {
+        guard Bundle.main.bundleURL.pathExtension == "appex" else { return "app" }
+        return Bundle.main.bundleIdentifier?.split(separator: ".").last.map(String.init) ?? "extension"
+    }()
     static let didChange = Foundation.Notification.Name("ntfy.ackLogDidChange")
     /// Posted across processes after every save. The extension records an ack that arrives by push,
     /// often before the app's own poll sees it (and the app then skips it as already seen), so
@@ -452,23 +552,55 @@ final class AckLog: ObservableObject {
     static let darwinName = "\(Config.appGroupId).agentAcks"
     /// Old acks drop out past this many; a question is out of Waiting after seven days anyway.
     static let limit = 500
+    /// Process-wide lock for `defaults:` test instances so separate handles to the same suite serialize.
+    private static let defaultsLock = NSRecursiveLock()
 
     /// Bumped on the main queue whenever an ack lands here, or the extension may have added one.
     @Published private(set) var revision = 0
-    private let defaults: UserDefaults
-    private let lock = NSLock()
+    private let defaults: UserDefaults?
+    private let file: SharedStateFile<State>?
+    /// The retry list when there are no app-group defaults to keep it in (test instances).
+    private var memoryRetry = State()
+    /// Bumped on every change to `memoryRetry`, so a writer clears only the list it folded in.
+    private var memoryRetryGeneration = 0
+    private let retryLock = NSLock()
+    /// This process's retry list key, and the lists already decoded (by their stored bytes).
+    private let retryOwner: String
+    private var retryDecoded: [String: (data: Data, state: State)] = [:]
+
+    #if DEBUG
+    var cacheDecodeCountForTesting: Int { file?.decodeCount ?? 0 }
+    #endif
+
+    init(directory: URL, legacyDefaults: UserDefaults? = nil, observesOtherProcesses: Bool = false,
+         retryOwner: String = AckLog.processRetryOwner) {
+        self.file = SharedStateFile<State>(name: Self.fileName, directory: directory)
+        self.defaults = legacyDefaults
+        self.retryOwner = retryOwner
+        if observesOtherProcesses {
+            installDarwinObserver()
+        }
+    }
 
     init(defaults: UserDefaults, observesOtherProcesses: Bool = false) {
         self.defaults = defaults
+        self.file = nil
+        self.retryOwner = Self.processRetryOwner
         if observesOtherProcesses {
-            CFNotificationCenterAddObserver(
-                CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(),
-                { _, observer, _, _, _ in
-                    guard let observer else { return }
-                    Unmanaged<AckLog>.fromOpaque(observer).takeUnretainedValue().changed()
-                },
-                Self.darwinName as CFString, nil, .deliverImmediately)
+            installDarwinObserver()
         }
+    }
+
+    private func installDarwinObserver() {
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let log = Unmanaged<AckLog>.fromOpaque(observer).takeUnretainedValue()
+                log.file?.invalidateCache()
+                log.changed()
+            },
+            Self.darwinName as CFString, nil, .deliverImmediately)
     }
 
     deinit {
@@ -487,41 +619,177 @@ final class AckLog: ObservableObject {
         "\(normalizeBaseUrl(baseUrl))|\(topic)|\(sequence)"
     }
 
-    private func all() -> [String: AgentAck.Record] {
-        guard let data = defaults.data(forKey: Self.defaultsKey),
-              let decoded = try? JSONDecoder().decode([String: AgentAck.Record].self, from: data) else { return [:] }
-        return decoded
+    private func legacyState() -> State {
+        guard let defaults else { return State() }
+        var state = State()
+        if let data = defaults.data(forKey: Self.defaultsKey),
+           let decoded = try? JSONDecoder().decode([String: AgentAck.Record].self, from: data) {
+            state.records = decoded
+        }
+        if let data = defaults.data(forKey: Self.answersKey),
+           let decoded = try? JSONDecoder().decode([String: AgentAck.SeenAnswer].self, from: data) {
+            state.answers = decoded
+        }
+        if let data = defaults.data(forKey: Self.dismissalsKey),
+           let decoded = try? JSONDecoder().decode([String: AgentAck.SeenDismissal].self, from: data) {
+            state.dismissals = decoded
+        }
+        return state
+    }
+
+    private func clearLegacyDefaults() {
+        defaults?.removeObject(forKey: Self.defaultsKey)
+        defaults?.removeObject(forKey: Self.answersKey)
+        defaults?.removeObject(forKey: Self.dismissalsKey)
+    }
+
+    private var ownRetryKey: String { Self.retryKeyPrefix + retryOwner }
+
+    /// Decodes a stored list once per distinct bytes. Call with `retryLock` held.
+    private func decodedRetry(_ key: String, _ data: Data) -> State {
+        if let cached = retryDecoded[key], cached.data == data { return cached.state }
+        let state = (try? JSONDecoder().decode(State.self, from: data)) ?? State()
+        retryDecoded[key] = (data, state)
+        return state
+    }
+
+    /// Every process's retry list, merged, and this process's own list with a token for it (its
+    /// stored bytes, or the in-memory generation), so a writer clears only what it folded in.
+    private func retryState() -> (all: State, own: State, token: Data?) {
+        retryLock.lock(); defer { retryLock.unlock() }
+        guard let defaults else {
+            return (memoryRetry, memoryRetry, memoryRetry.isEmpty ? nil : withUnsafeBytes(of: memoryRetryGeneration) { Data($0) })
+        }
+        var all = State(), own = State(), token: Data?
+        for owner in Set(Self.retryOwners + [retryOwner]) {
+            let key = Self.retryKeyPrefix + owner
+            guard let data = defaults.data(forKey: key) else { continue }
+            let state = decodedRetry(key, data)
+            _ = all.absorb(state)
+            if owner == retryOwner { own = state; token = data }
+        }
+        return (all, own, token)
+    }
+
+    /// Adds to this process's own list; only this process writes it, under `retryLock`.
+    private func storeRetry(_ mutate: (inout State) -> Bool) {
+        retryLock.lock(); defer { retryLock.unlock() }
+        guard let defaults else {
+            if mutate(&memoryRetry) { memoryRetryGeneration += 1 }
+            return
+        }
+        var state = defaults.data(forKey: ownRetryKey).map { decodedRetry(ownRetryKey, $0) } ?? State()
+        guard mutate(&state), let data = try? JSONEncoder().encode(state) else { return }
+        defaults.set(data, forKey: ownRetryKey)
+    }
+
+    /// Clears this process's own list if nothing was added since `token` was read.
+    private func clearRetry(ifStill token: Data?) {
+        guard let token else { return }
+        retryLock.lock(); defer { retryLock.unlock() }
+        guard let defaults else {
+            if withUnsafeBytes(of: memoryRetryGeneration, { Data($0) }) == token { memoryRetry = State() }
+            return
+        }
+        if defaults.data(forKey: ownRetryKey) == token { defaults.removeObject(forKey: ownRetryKey) }
+    }
+
+    private func readState() -> State {
+        if let file {
+            var state: State
+            switch file.loadCached() {
+            case .value(let stored): state = stored
+            case .missing: state = legacyState()
+            case .unreadable: state = State()
+            }
+            let retry = retryState().all
+            if !retry.isEmpty { _ = state.absorb(retry) }
+            return state
+        }
+        Self.defaultsLock.lock()
+        defer { Self.defaultsLock.unlock() }
+        return legacyState()
+    }
+
+    /// One locked read-modify-write. True when something was written, false when nothing changed,
+    /// nil when the shared file couldn't be written: the change is then kept in the retry list,
+    /// so readers here and in the other process still see it.
+    @discardableResult
+    private func mutateState(_ mutate: (inout State) -> Bool) -> Bool? {
+        let saved: Bool
+        if let file {
+            let retry = retryState()
+            let outcome = file.update { stored -> (write: Bool, result: Bool) in
+                let migrating = (stored == nil)
+                var state = stored ?? self.legacyState()
+                // Every process's kept entries; the merge rules keep a stale one out (R3 B-2).
+                let folded = !retry.all.isEmpty && state.absorb(retry.all)
+                let changed = mutate(&state) || folded
+                guard changed else { return (false, false) }
+                stored = state
+                if migrating { self.clearLegacyDefaults() }
+                return (true, true)
+            }
+            guard let outcome else {
+                Log.e("AckLog", "Cannot write \(Self.fileName); keeping the change to retry on the next write")
+                var kept = false
+                storeRetry { state in
+                    kept = mutate(&state)
+                    return kept
+                }
+                if kept { notifyChanged() }
+                return nil
+            }
+            clearRetry(ifStill: retry.token)
+            saved = outcome
+        } else {
+            Self.defaultsLock.lock()
+            var state = legacyState()
+            let changed = mutate(&state)
+            if changed, let defaults {
+                if let data = try? JSONEncoder().encode(state.records) { defaults.set(data, forKey: Self.defaultsKey) }
+                if let data = try? JSONEncoder().encode(state.answers) { defaults.set(data, forKey: Self.answersKey) }
+                if let data = try? JSONEncoder().encode(state.dismissals) { defaults.set(data, forKey: Self.dismissalsKey) }
+            }
+            Self.defaultsLock.unlock()
+            saved = changed
+        }
+        if saved { notifyChanged() }
+        return saved
+    }
+
+    private func notifyChanged() {
+        changed()
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             CFNotificationName(Self.darwinName as CFString), nil, nil, true)
+    }
+
+    /// Everything one save found, in one locked write (REVIEW-ROUND2 S-A): true when written, false
+    /// when there was nothing new, nil when it is kept in the retry list instead.
+    @discardableResult
+    func apply(records: [(key: String, record: AgentAck.Record)] = [],
+               answers: [(key: String, answer: AgentAck.SeenAnswer)] = [],
+               dismissals: [(key: String, dismissal: AgentAck.SeenDismissal)] = []) -> Bool? {
+        guard !records.isEmpty || !answers.isEmpty || !dismissals.isEmpty else { return false }
+        return mutateState { state in
+            var changed = false
+            for item in records { changed = state.merge(item.record, forKey: item.key) || changed }
+            for item in answers { changed = state.merge(item.answer, forKey: item.key) || changed }
+            for item in dismissals { changed = state.merge(item.dismissal, forKey: item.key) || changed }
+            return changed
+        }
     }
 
     /// The ack on this version of the question, if any.
     func record(forKey key: String, version: String?) -> AgentAck.Record? {
-        lock.lock(); defer { lock.unlock() }
-        guard let record = all()[key], version == nil || record.version == version else { return nil }
+        guard let record = readState().records[key], version == nil || record.version == version else { return nil }
         return record
     }
 
     /// Keeps the newest ack per question version. False when an ack as new or newer is already there.
     @discardableResult
     func save(_ record: AgentAck.Record, forKey key: String) -> Bool {
-        lock.lock()
-        var records = all()
-        if let current = records[key], current.version == record.version,
-           current.time > record.time || current.id == record.id {
-            lock.unlock()
-            return false
-        }
-        records[key] = record
-        if records.count > Self.limit {
-            for old in records.sorted(by: { $0.value.time < $1.value.time }).prefix(records.count - Self.limit) {
-                records.removeValue(forKey: old.key)
-            }
-        }
-        if let data = try? JSONEncoder().encode(records) { defaults.set(data, forKey: Self.defaultsKey) }
-        lock.unlock()
-        changed()
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             CFNotificationName(Self.darwinName as CFString), nil, nil, true)
-        return true
+        mutateState { $0.merge(record, forKey: key) } ?? false
     }
 
     /// Answers to a question seen on its topic (agent protocol v2, SPEC 2): a message tagged `ans`
@@ -530,85 +798,32 @@ final class AckLog: ObservableObject {
     /// and the same redraw covers both.
     static let answersKey = "agentAnswers.v1"
 
-    private func answers() -> [String: AgentAck.SeenAnswer] {
-        guard let data = defaults.data(forKey: Self.answersKey),
-              let decoded = try? JSONDecoder().decode([String: AgentAck.SeenAnswer].self, from: data) else { return [:] }
-        return decoded
-    }
-
     /// The answer seen for this version of the question, if any.
     func answer(forKey key: String, version: String?) -> AgentAck.SeenAnswer? {
-        lock.lock(); defer { lock.unlock() }
-        guard let answer = answers()[key], version == nil || answer.version == version else { return nil }
+        guard let answer = readState().answers[key], version == nil || answer.version == version else { return nil }
         return answer
     }
 
     /// Keeps the newest answer per question version. False when one as new or newer is already there.
     @discardableResult
     func saveAnswer(_ answer: AgentAck.SeenAnswer, forKey key: String) -> Bool {
-        lock.lock()
-        var entries = answers()
-        // For one question version an answer read from an encrypted message outranks a plain one,
-        // which any topic writer can publish: a plain answer never replaces it, it always replaces a
-        // plain one. Between answers of the same standing the newest wins.
-        if let current = entries[key], current.version == answer.version, current.id == answer.id
-            || ((current.verified == true) == (answer.verified == true) ? current.time > answer.time
-                                                                          : current.verified == true) {
-            lock.unlock()
-            return false
-        }
-        entries[key] = answer
-        if entries.count > Self.limit {
-            for old in entries.sorted(by: { $0.value.time < $1.value.time }).prefix(entries.count - Self.limit) {
-                entries.removeValue(forKey: old.key)
-            }
-        }
-        if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: Self.answersKey) }
-        lock.unlock()
-        changed()
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             CFNotificationName(Self.darwinName as CFString), nil, nil, true)
-        return true
+        mutateState { $0.merge(answer, forKey: key) } ?? false
     }
 
     /// Dismissed receipts seen on a question's topic (`DismissReceipt`, from 1.33), from this device
     /// or another one. Like answers, the store keeps no row for them.
     static let dismissalsKey = "agentDismissals.v1"
 
-    private func dismissals() -> [String: AgentAck.SeenDismissal] {
-        guard let data = defaults.data(forKey: Self.dismissalsKey),
-              let decoded = try? JSONDecoder().decode([String: AgentAck.SeenDismissal].self, from: data) else { return [:] }
-        return decoded
-    }
-
     /// The dismissal seen for this version of the question, if any.
     func dismissal(forKey key: String, version: String?) -> AgentAck.SeenDismissal? {
-        lock.lock(); defer { lock.unlock() }
-        guard let dismissal = dismissals()[key], version == nil || dismissal.version == version else { return nil }
+        guard let dismissal = readState().dismissals[key], version == nil || dismissal.version == version else { return nil }
         return dismissal
     }
 
     /// Keeps the first dismissal per question version. False when this version is already dismissed.
     @discardableResult
     func saveDismissal(_ dismissal: AgentAck.SeenDismissal, forKey key: String) -> Bool {
-        lock.lock()
-        var entries = dismissals()
-        if let current = entries[key], current.version == dismissal.version {
-            lock.unlock()
-            return false
-        }
-        entries[key] = dismissal
-        if entries.count > Self.limit {
-            for old in entries.sorted(by: { $0.value.time < $1.value.time }).prefix(entries.count - Self.limit) {
-                entries.removeValue(forKey: old.key)
-            }
-        }
-        if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: Self.dismissalsKey) }
-        lock.unlock()
-        changed()
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             CFNotificationName(Self.darwinName as CFString), nil, nil, true)
-        return true
+        mutateState { $0.merge(dismissal, forKey: key) } ?? false
     }
 }
 

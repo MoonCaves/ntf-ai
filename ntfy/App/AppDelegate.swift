@@ -58,8 +58,20 @@ class AppDelegate: UIResponder, UIApplicationDelegate, ObservableObject {
     @Published private(set) var hasPushRegistration = false
     @Published private(set) var criticalAlertSetting: UNNotificationSetting = .notSupported
 
+    /// Factory for the relay AppDelegate drains; shares the exact file-backed storage that
+    /// `NotificationResponseRelay.shared` writes in the Mac Notification Service Extension.
+    static func makeResponseRelay(
+        directory: URL? = nil,
+        legacyDefaults: UserDefaults = UserDefaults(suiteName: Store.appGroup) ?? .standard
+    ) -> NotificationResponseRelay {
+        if let directory {
+            return NotificationResponseRelay(directory: directory, legacyDefaults: legacyDefaults)
+        }
+        return NotificationResponseRelay.shared
+    }
+
     /// Taps the extension received in the app's place (on a Mac), and the guard that runs each tap once.
-    private let responseRelay = NotificationResponseRelay(defaults: UserDefaults(suiteName: Store.appGroup) ?? .standard)
+    private let responseRelay = AppDelegate.makeResponseRelay()
     private var responseDeduper = NotificationResponseDeduper()
     private var relayActivationObserver: NSObjectProtocol?
     /// Coming to the front, from launch on (`AppActivation`): on the Mac a view subscribes too late.
@@ -494,7 +506,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, ObservableObject {
             finish.complete()
             return
         }
-        wake.onCancel(end)
+        // Keep the background task alive until `bridgeMaintenance` finishes (including any async
+        // URLSession cancellation callbacks that acquire SharedFileLock), bounded by the UIKit
+        // expiration handler above. Ending synchronously on `wake.onCancel` risked 0xdead10cc.
         finish.complete()
         bridgeMaintenance(wake) { end() }
     }
@@ -541,6 +555,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, ObservableObject {
     }
     var endNotificationBackgroundTask: (UIBackgroundTaskIdentifier) -> Void = {
         UIApplication.shared.endBackgroundTask($0)
+    }
+    var openURL: (URL) -> Void = {
+        UIApplication.shared.open($0, options: [:], completionHandler: nil)
     }
 
     /// Seconds the attachment download may take: 20, or within a wake what is left of it, less
@@ -727,13 +744,25 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         // A banner or lock-screen answer to an agent's question past its deadline (from 1.33, a schema's
         // `exp` or an `exp-` tag): the agent no longer takes it, so nothing is sent and the banner goes.
         if let action, let message = decodedMessage, AgentQuestion.isAnswerAction(action),
-           AgentQuestion.locksAfterAnswer(tags: message.tags ?? [], actions: message.actions ?? []),
-           AgentDeadline(tags: message.tags ?? [], actions: message.actions ?? []).isExpired() {
-            Log.w(tag, "Refusing an answer to a question past its deadline", action.id)
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [notificationId])
-            LockScreenButtons.notifyExpired(action.label)
-            completionHandler()
-            return
+           AgentQuestion.locksAfterAnswer(tags: message.tags ?? [], actions: message.actions ?? []) {
+            if AgentDeadline(tags: message.tags ?? [], actions: message.actions ?? []).isExpired() {
+                Log.w(tag, "Refusing an answer to a question past its deadline", action.id)
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [notificationId])
+                LockScreenButtons.notifyExpired(action.label)
+                completionHandler()
+                return
+            }
+            let baseUrl = userInfo["base_url"] as? String ?? Config.appBaseUrl
+            let key = AnswerKey(baseUrl: baseUrl, topic: message.topic, sequence: message.sequence,
+                                version: message.id.isEmpty ? nil : message.id)
+            let questionTime = message.time > 0 ? Date(timeIntervalSince1970: TimeInterval(message.time)) : nil
+            if answerLog.isSending(key) || answerLog.isAlreadyAnswered(key, seen: Store.shared.ackLog, questionTime: questionTime) {
+                Log.w(tag, "Refusing a second answer to an already-answered agent question", action.id)
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [notificationId])
+                SequenceRemoval(baseUrl: baseUrl, topic: message.topic, sequence: message.sequence).removeDelivered()
+                completionHandler()
+                return
+            }
         }
         guard responseDeduper.shouldHandle(notificationId: notificationId, actionIdentifier: actionIdentifier) else {
             Log.d(tag, "Ignoring a notification response that was already handled", actionIdentifier)
@@ -761,8 +790,10 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         }
         Store.shared.read(message: message, baseUrl: baseUrl)
         
-        // Show current topic, and the tapped message's page on top of it
-        if message.topic != "" {
+        // Show current topic, and the tapped message's page on top of it — only for foreground
+        // taps (never for background iOS HTTP/reply actions, which would tear down the active UI).
+        let isBackgroundAction = !ProcessInfo.processInfo.isiOSAppOnMac && (action?.action == "http" || isReply)
+        if message.topic != "", !isBackgroundAction {
             selectedMessageSequence = actionIdentifier == UNNotificationDefaultActionIdentifier ? message.sequence : nil
             selectedBaseUrl = topicUrl(baseUrl: baseUrl, topic: message.topic)
         }
@@ -787,7 +818,8 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
                     }
                     execution = ActionExecutor.execute(action, notificationId: notificationId, baseUrl: baseUrl,
                                                        replyText: isReply ? userText : nil,
-                                                       answer: AnswerKey(baseUrl: baseUrl, topic: message.topic, sequence: message.sequence),
+                                                       answer: AnswerKey(baseUrl: baseUrl, topic: message.topic, sequence: message.sequence,
+                                                                         version: message.id.isEmpty ? nil : message.id),
                                                        repeatable: !AgentQuestion.locksAfterAnswer(tags: message.tags ?? [],
                                                                                                    actions: message.actions ?? []),
                                                        answerLog: self.answerLog) {
@@ -799,7 +831,7 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
             }
             ActionExecutor.execute(action, notificationId: notificationId, baseUrl: baseUrl)
         } else if let url = ClickURL.url(from: message.click) {
-            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            openURL(url)
         }
     
         completionHandler()

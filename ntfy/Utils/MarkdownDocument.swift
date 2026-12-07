@@ -140,34 +140,40 @@ struct MarkdownDocument: Equatable {
             interpretedSyntax: .full,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
-        guard let attributed = try? AttributedString(markdown: prepared.text, options: options) else {
+        guard var attributed = try? AttributedString(markdown: prepared.text, options: options) else {
             return MarkdownDocument(blocks: [.paragraph(segments: [.text(AttributedString(bounded))])])
         }
 
         var runs: [RunSlice] = []
         runs.reserveCapacity(attributed.runs.count)
+        var linkUpdates: [(Range<AttributedString.Index>, URL?)] = []
         for run in attributed.runs {
-            var slice = AttributedString(attributed[run.range])
-            slice.presentationIntent = nil
             // A tapped link opens with no further question, so only the schemes `ClickURL` allows
             // survive (http, https, mailto, tel, sms): `[x](shortcuts://...)` stays plain text.
             let safeLink = run.link.flatMap { ClickURL.url(from: $0.absoluteString) }
-            slice.link = safeLink
+            if safeLink != run.link {
+                linkUpdates.append((run.range, safeLink))
+            }
             let path = run.presentationIntent.map { Array($0.components.reversed()) } ?? []
             runs.append(RunSlice(
-                attributed: slice,
+                range: run.range,
                 path: path,
                 imageURL: run.imageURL,
                 link: safeLink
             ))
         }
+        attributed.presentationIntent = nil
+        for (range, safeLink) in linkUpdates {
+            attributed[range].link = safeLink
+        }
 
-        var tableTruncationQueue = prepared.tableTruncations
         let blocks = buildBlocks(
             from: runs,
+            source: attributed,
             depth: 0,
             linkedImages: prepared.linkedImages,
-            tableTruncations: &tableTruncationQueue
+            thematicBreakSentinel: prepared.thematicBreakSentinel,
+            tableTruncations: prepared.tableTruncations
         )
         return MarkdownDocument(blocks: blocks)
     }
@@ -223,16 +229,24 @@ struct MarkdownDocument: Equatable {
         let text: String
         /// Sentinel token -> linked image metadata (Foundation drops `imageURL` inside links).
         let linkedImages: [String: MarkdownImageInfo]
-        /// Truncated row counts per table encountered, in document order.
-        let tableTruncations: [Int]
+        /// Per-parse sentinel emitted for horizontal rules on iOS 15–17, or `nil` if none emitted.
+        let thematicBreakSentinel: String?
+        /// Sentinel token emitted immediately after a pre-truncated table -> omitted row count.
+        let tableTruncations: [String: Int]
     }
 
-    private static let thematicBreakSentinel = "\u{E000}NTFY_MD_HR\u{E001}"
-    private static let linkedImagePrefix = "\u{E000}NTFY_MD_LIMG_"
-    private static let linkedImageSuffix = "\u{E001}"
+    private static let sentinelSuffix = "\u{E001}"
     private static let linkedImageRegex = try? NSRegularExpression(
         pattern: #"^\[!\[([^\]]*)\]\(([^)\s]+)\)\]\(([^)\s]+)\)$"#
     )
+
+    private static func makeSentinelPrefix(avoiding text: String) -> String {
+        var prefix: String
+        repeat {
+            prefix = "\u{E000}NTFY_MD_\(UUID().uuidString)_"
+        } while text.contains(prefix)
+        return prefix
+    }
 
     private static func preprocessSource(_ source: String) -> PreparedSource {
         let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
@@ -242,7 +256,16 @@ struct MarkdownDocument: Equatable {
         output.reserveCapacity(min(lines.count, 1024))
 
         var linkedImages: [String: MarkdownImageInfo] = [:]
-        var tableTruncations: [Int] = []
+        var tableTruncations: [String: Int] = [:]
+        var sentinelPrefix: String? = nil
+        var thematicBreakSentinel: String? = nil
+
+        func activeSentinelPrefix() -> String {
+            if let existing = sentinelPrefix { return existing }
+            let created = makeSentinelPrefix(avoiding: normalized)
+            sentinelPrefix = created
+            return created
+        }
 
         var fenceChar: Character? = nil
         var fenceLen = 0
@@ -250,8 +273,8 @@ struct MarkdownDocument: Equatable {
 
         while i < lines.count {
             let line = lines[i]
-            let trimmed = line.drop(while: { $0 == " " })
-            let indent = line.count - trimmed.count
+            let indent = leadingIndentColumns(line)
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
 
             // Track fenced code blocks so we never mutate anything inside code.
             if indent <= 3, let first = trimmed.first, first == "`" || first == "~" {
@@ -283,7 +306,8 @@ struct MarkdownDocument: Equatable {
             }
 
             // Pre-parse table row cap: prevents cmark-gfm from spending >250ms parsing 2,000+ rows.
-            if i + 1 < lines.count, isTableHeaderPair(line, lines[i + 1]) {
+            if indent <= 3, i + 1 < lines.count, isTableHeaderPair(line, lines[i + 1]) {
+                let tableIndent = String(line.prefix(while: { $0 == " " }))
                 output.append(line)
                 output.append(lines[i + 1])
                 i += 2
@@ -303,7 +327,15 @@ struct MarkdownDocument: Equatable {
                     }
                     i += 1
                 }
-                tableTruncations.append(droppedRows)
+                if droppedRows > 0 {
+                    let token = "\(activeSentinelPrefix())TTRUNC_\(tableTruncations.count)\(sentinelSuffix)"
+                    tableTruncations[token] = droppedRows
+                    output.append("")
+                    output.append(tableIndent + token)
+                    if i < lines.count, !lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
+                        output.append("")
+                    }
+                }
                 continue
             }
 
@@ -319,7 +351,7 @@ struct MarkdownDocument: Equatable {
                 let alt = String(trimmedFull[altRange]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let rawImg = String(trimmedFull[imgRange])
                 let rawLink = String(trimmedFull[linkRange])
-                let token = "\(linkedImagePrefix)\(linkedImages.count)\(linkedImageSuffix)"
+                let token = "\(activeSentinelPrefix())LIMG_\(linkedImages.count)\(sentinelSuffix)"
                 linkedImages[token] = MarkdownImageInfo(
                     alt: alt,
                     url: URL(string: rawImg),
@@ -336,7 +368,9 @@ struct MarkdownDocument: Equatable {
                 // Make sure this isn't a Setext H2 underline right after a paragraph line.
                 let prevNonEmpty = output.last.map { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? false
                 if !prevNonEmpty || !trimmedFull.allSatisfy({ $0 == "-" || $0 == " " }) {
-                    output.append(thematicBreakSentinel)
+                    let token = thematicBreakSentinel ?? "\(activeSentinelPrefix())HR\(sentinelSuffix)"
+                    thematicBreakSentinel = token
+                    output.append(token)
                     i += 1
                     continue
                 }
@@ -349,6 +383,7 @@ struct MarkdownDocument: Equatable {
         return PreparedSource(
             text: output.joined(separator: "\n"),
             linkedImages: linkedImages,
+            thematicBreakSentinel: thematicBreakSentinel,
             tableTruncations: tableTruncations
         )
     }
@@ -360,19 +395,67 @@ struct MarkdownDocument: Equatable {
         return stripped.allSatisfy { $0 == first }
     }
 
+    private static func leadingIndentColumns(_ line: String) -> Int {
+        var cols = 0
+        for ch in line {
+            if ch == " " {
+                cols += 1
+            } else if ch == "\t" {
+                cols += 4 - (cols % 4)
+            } else {
+                break
+            }
+        }
+        return cols
+    }
+
+    private static func tableCellCount(_ trimmedLine: String) -> Int {
+        var s = trimmedLine[...]
+        if s.first == "|" { s = s.dropFirst() }
+        if s.last == "|" {
+            let beforeLast = s.dropLast()
+            var backslashes = 0
+            for ch in beforeLast.reversed() {
+                if ch == "\\" { backslashes += 1 } else { break }
+            }
+            if backslashes % 2 == 0 {
+                s = beforeLast
+            }
+        }
+        var count = 1
+        var escaped = false
+        for ch in s {
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                count += 1
+            }
+        }
+        return count
+    }
+
     private static func isTableHeaderPair(_ headerLine: String, _ delimiterLine: String) -> Bool {
+        // CommonMark indented code blocks (>=4 columns) are never GFM tables.
+        guard leadingIndentColumns(headerLine) <= 3, leadingIndentColumns(delimiterLine) <= 3 else {
+            return false
+        }
         let h = headerLine.trimmingCharacters(in: .whitespaces)
         let d = delimiterLine.trimmingCharacters(in: .whitespaces)
         guard h.contains("|"), d.contains("-") else { return false }
-        // Delimiter row consists solely of pipes, colons, hyphens, and whitespace, with at least one `---` cell.
+        // Delimiter row consists solely of pipes, colons, hyphens, and whitespace, with valid cells.
         guard d.allSatisfy({ $0 == "|" || $0 == ":" || $0 == "-" || $0 == " " || $0 == "\t" }) else { return false }
-        let parts = d.split(separator: "|", omittingEmptySubsequences: true)
+        var delimInner = d[...]
+        if delimInner.first == "|" { delimInner = delimInner.dropFirst() }
+        if delimInner.last == "|" { delimInner = delimInner.dropLast() }
+        guard !delimInner.isEmpty else { return false }
+        let parts = delimInner.split(separator: "|", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard !parts.isEmpty else { return false }
-        return parts.allSatisfy { cell in
+        guard !parts.isEmpty, parts.allSatisfy({ cell in
             cell.range(of: #"^:?-+:?$"#, options: .regularExpression) != nil
-        }
+        }) else { return false }
+        return tableCellCount(h) == parts.count
     }
 
     private static func truncateUTF8IfNeeded(_ source: String, maxBytes: Int) -> String {
@@ -391,7 +474,7 @@ struct MarkdownDocument: Equatable {
     // MARK: - PresentationIntent tree builder
 
     private struct RunSlice {
-        let attributed: AttributedString
+        let range: Range<AttributedString.Index>
         /// Outermost-to-innermost PresentationIntent components.
         let path: [PresentationIntent.IntentType]
         let imageURL: URL?
@@ -400,20 +483,38 @@ struct MarkdownDocument: Equatable {
 
     private static func buildBlocks(
         from runs: [RunSlice],
+        source: AttributedString,
         depth: Int,
         linkedImages: [String: MarkdownImageInfo],
-        tableTruncations: inout [Int]
+        thematicBreakSentinel: String?,
+        tableTruncations: [String: Int]
     ) -> [MarkdownBlock] {
         var result: [MarkdownBlock] = []
         var index = 0
+
+        func appendParagraphOrSentinel(_ segs: [MarkdownInlineSegment]) {
+            if !tableTruncations.isEmpty, segs.count == 1, case .text(let attr) = segs[0] {
+                let raw = String(attr.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let dropped = tableTruncations[raw] {
+                    if case .table(var table)? = result.last {
+                        table.truncatedRowCount += dropped
+                        result[result.count - 1] = .table(table)
+                    }
+                    return
+                }
+            }
+            result.append(paragraphOrSentinel(segs, linkedImages: linkedImages, thematicBreakSentinel: thematicBreakSentinel))
+        }
 
         while index < runs.count {
             let current = runs[index]
             guard depth < current.path.count else {
                 var end = index + 1
                 while end < runs.count, depth >= runs[end].path.count { end += 1 }
-                let segs = inlineSegments(from: Array(runs[index..<end]))
-                if !segs.isEmpty { result.append(paragraphOrSentinel(segs, linkedImages: linkedImages)) }
+                let segs = inlineSegments(from: Array(runs[index..<end]), source: source)
+                if !segs.isEmpty {
+                    appendParagraphOrSentinel(segs)
+                }
                 index = end
                 continue
             }
@@ -430,22 +531,22 @@ struct MarkdownDocument: Equatable {
 
             switch component.kind {
             case .header(let level):
-                let segs = inlineSegments(from: group)
+                let segs = inlineSegments(from: group, source: source)
                 if !segs.isEmpty {
                     result.append(.heading(level: max(1, min(6, level)), segments: segs))
                 }
 
             case .paragraph:
-                let segs = inlineSegments(from: group)
+                let segs = inlineSegments(from: group, source: source)
                 if !segs.isEmpty {
-                    result.append(paragraphOrSentinel(segs, linkedImages: linkedImages))
+                    appendParagraphOrSentinel(segs)
                 }
 
             case .thematicBreak:
                 result.append(.thematicBreak)
 
             case .codeBlock(let languageHint):
-                var raw = group.map { String($0.attributed.characters) }.joined()
+                var raw = group.map { String(source[$0.range].characters) }.joined()
                 if raw.hasSuffix("\n") { raw.removeLast() }
                 if raw.count > MarkdownSafetyLimits.maxCodeCharacters {
                     raw = String(raw.prefix(MarkdownSafetyLimits.maxCodeCharacters)) + "\n…"
@@ -456,9 +557,11 @@ struct MarkdownDocument: Equatable {
             case .blockQuote:
                 let inner = buildBlocks(
                     from: group,
+                    source: source,
                     depth: depth + 1,
                     linkedImages: linkedImages,
-                    tableTruncations: &tableTruncations
+                    thematicBreakSentinel: thematicBreakSentinel,
+                    tableTruncations: tableTruncations
                 )
                 guard !inner.isEmpty else { continue }
                 if depth >= MarkdownSafetyLimits.maxNestingDepth {
@@ -470,10 +573,12 @@ struct MarkdownDocument: Equatable {
             case .unorderedList:
                 let items = buildListItems(
                     from: group,
+                    source: source,
                     depth: depth + 1,
                     isUnordered: true,
                     linkedImages: linkedImages,
-                    tableTruncations: &tableTruncations
+                    thematicBreakSentinel: thematicBreakSentinel,
+                    tableTruncations: tableTruncations
                 )
                 if !items.isEmpty {
                     if depth >= MarkdownSafetyLimits.maxNestingDepth {
@@ -486,10 +591,12 @@ struct MarkdownDocument: Equatable {
             case .orderedList:
                 let items = buildListItems(
                     from: group,
+                    source: source,
                     depth: depth + 1,
                     isUnordered: false,
                     linkedImages: linkedImages,
-                    tableTruncations: &tableTruncations
+                    thematicBreakSentinel: thematicBreakSentinel,
+                    tableTruncations: tableTruncations
                 )
                 if !items.isEmpty {
                     if depth >= MarkdownSafetyLimits.maxNestingDepth {
@@ -501,22 +608,23 @@ struct MarkdownDocument: Equatable {
                 }
 
             case .table(let columns):
-                let preDropped = tableTruncations.isEmpty ? 0 : tableTruncations.removeFirst()
-                result.append(.table(buildTable(columns: columns, runs: group, depth: depth + 1, preDroppedRows: preDropped)))
+                result.append(.table(buildTable(columns: columns, runs: group, source: source, depth: depth + 1, preDroppedRows: 0)))
 
             default:
                 let maxDepth = group.map(\.path.count).max() ?? 0
                 if depth + 1 < maxDepth {
                     result.append(contentsOf: buildBlocks(
                         from: group,
+                        source: source,
                         depth: depth + 1,
                         linkedImages: linkedImages,
-                        tableTruncations: &tableTruncations
+                        thematicBreakSentinel: thematicBreakSentinel,
+                        tableTruncations: tableTruncations
                     ))
                 } else {
-                    let segs = inlineSegments(from: group)
+                    let segs = inlineSegments(from: group, source: source)
                     if !segs.isEmpty {
-                        result.append(paragraphOrSentinel(segs, linkedImages: linkedImages))
+                        appendParagraphOrSentinel(segs)
                     }
                 }
             }
@@ -526,10 +634,12 @@ struct MarkdownDocument: Equatable {
 
     private static func buildListItems(
         from runs: [RunSlice],
+        source: AttributedString,
         depth: Int,
         isUnordered: Bool,
         linkedImages: [String: MarkdownImageInfo],
-        tableTruncations: inout [Int]
+        thematicBreakSentinel: String?,
+        tableTruncations: [String: Int]
     ) -> [MarkdownListItem] {
         var items: [MarkdownListItem] = []
         var index = 0
@@ -554,9 +664,11 @@ struct MarkdownDocument: Equatable {
 
             var childBlocks = buildBlocks(
                 from: group,
+                source: source,
                 depth: depth + 1,
                 linkedImages: linkedImages,
-                tableTruncations: &tableTruncations
+                thematicBreakSentinel: thematicBreakSentinel,
+                tableTruncations: tableTruncations
             )
             var checkbox: Bool? = nil
             if isUnordered, let first = childBlocks.first,
@@ -585,6 +697,7 @@ struct MarkdownDocument: Equatable {
     private static func buildTable(
         columns: [PresentationIntent.TableColumn],
         runs: [RunSlice],
+        source: AttributedString,
         depth: Int,
         preDroppedRows: Int
     ) -> MarkdownTableData {
@@ -641,7 +754,7 @@ struct MarkdownDocument: Equatable {
                 let cellGroup = Array(rowRuns[cIdx..<cEnd])
                 cIdx = cEnd
                 if case .tableCell(let columnIndex) = cellComp.kind, columnIndex >= 0, columnIndex < colCount {
-                    cells[columnIndex] = inlineSegments(from: cellGroup)
+                    cells[columnIndex] = inlineSegments(from: cellGroup, source: source)
                 }
             }
 
@@ -662,15 +775,17 @@ struct MarkdownDocument: Equatable {
 
     private static func paragraphOrSentinel(
         _ segments: [MarkdownInlineSegment],
-        linkedImages: [String: MarkdownImageInfo]
+        linkedImages: [String: MarkdownImageInfo],
+        thematicBreakSentinel: String?
     ) -> MarkdownBlock {
         if segments.count == 1 {
             if case .image(let info) = segments[0] {
                 return .image(info)
             }
-            if case .text(let attr) = segments[0] {
+            if case .text(let attr) = segments[0],
+               thematicBreakSentinel != nil || !linkedImages.isEmpty {
                 let raw = String(attr.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                if raw == thematicBreakSentinel {
+                if let hr = thematicBreakSentinel, raw == hr {
                     return .thematicBreak
                 }
                 if let linked = linkedImages[raw] {
@@ -686,11 +801,20 @@ struct MarkdownDocument: Equatable {
     private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
     private static let longHttpRegex = try? NSRegularExpression(pattern: #"https?://[^\s<>"`“”]+"#, options: .caseInsensitive)
 
-    private static func inlineSegments(from runs: [RunSlice]) -> [MarkdownInlineSegment] {
+    private static func inlineSegments(from runs: [RunSlice], source: AttributedString) -> [MarkdownInlineSegment] {
         var segments: [MarkdownInlineSegment] = []
         var textBuffer = AttributedString()
+        var pendingRange: Range<AttributedString.Index>? = nil
 
         func flushText() {
+            if let range = pendingRange {
+                if textBuffer.characters.isEmpty {
+                    textBuffer = AttributedString(source[range])
+                } else {
+                    textBuffer.append(source[range])
+                }
+                pendingRange = nil
+            }
             guard !textBuffer.characters.isEmpty else { return }
             linkifyBareURLs(in: &textBuffer)
             segments.append(.text(textBuffer))
@@ -700,7 +824,7 @@ struct MarkdownDocument: Equatable {
         for run in runs {
             if let imageURL = run.imageURL {
                 flushText()
-                let alt = String(run.attributed.characters)
+                let alt = String(source[run.range].characters)
                     .replacingOccurrences(of: "\u{FFFC}", with: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 segments.append(.image(MarkdownImageInfo(
@@ -709,8 +833,17 @@ struct MarkdownDocument: Equatable {
                     rawURL: imageURL.absoluteString,
                     linkURL: run.link
                 )))
+            } else if let current = pendingRange, current.upperBound == run.range.lowerBound {
+                pendingRange = current.lowerBound..<run.range.upperBound
             } else {
-                textBuffer.append(run.attributed)
+                if let current = pendingRange {
+                    if textBuffer.characters.isEmpty {
+                        textBuffer = AttributedString(source[current])
+                    } else {
+                        textBuffer.append(source[current])
+                    }
+                }
+                pendingRange = run.range
             }
         }
         flushText()
@@ -718,17 +851,49 @@ struct MarkdownDocument: Equatable {
     }
 
     private static func linkifyBareURLs(in attributed: inout AttributedString) {
+        guard let detector = linkDetector else { return }
+        // Fast skip: if no contiguous unlinked non-code span has >= 4 characters, no ClickURL can match.
+        var contiguousUnlinked = 0
+        var hasUnlinkedCandidate = false
+        for run in attributed.runs {
+            if run.link == nil && run.inlinePresentationIntent?.contains(.code) != true {
+                for _ in attributed.characters[run.range] {
+                    contiguousUnlinked += 1
+                    if contiguousUnlinked >= 4 {
+                        hasUnlinkedCandidate = true
+                        break
+                    }
+                }
+                if hasUnlinkedCandidate { break }
+            } else {
+                contiguousUnlinked = 0
+            }
+        }
+        guard hasUnlinkedCandidate else { return }
+
         let text = String(attributed.characters)
-        guard !text.isEmpty, let detector = linkDetector else { return }
+        guard !text.isEmpty else { return }
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
         var links = detector.matches(in: text, range: full).compactMap { match in
             match.url.map { (range: match.range, url: $0) }
         }
+        guard !links.isEmpty else { return }
         if ns.length > 512 {
+            var byLocation: [Int: (range: NSRange, url: URL)]? = nil
+            var extensions: [(range: NSRange, url: URL)] = []
             longHttpRegex?.enumerateMatches(in: text, range: full) { match, _, _ in
-                guard let match, match.range.length > 512,
-                      let prefix = links.first(where: { $0.range.location == match.range.location }),
+                guard let match, match.range.length > 512 else { return }
+                let lookup = byLocation ?? {
+                    var map: [Int: (range: NSRange, url: URL)] = [:]
+                    map.reserveCapacity(links.count)
+                    for item in links where map[item.range.location] == nil {
+                        map[item.range.location] = item
+                    }
+                    byLocation = map
+                    return map
+                }()
+                guard let prefix = lookup[match.range.location],
                       match.range.length > prefix.range.length else { return }
                 var candidate = ns.substring(with: match.range)
                 let pairs: [Character: Character] = [")": "(", "]": "[", "}": "{"]
@@ -743,17 +908,57 @@ struct MarkdownDocument: Equatable {
                 let range = NSRange(location: match.range.location, length: candidate.utf16.count)
                 guard range.length > prefix.range.length, let url = URL(string: candidate),
                       let host = url.host, !host.isEmpty, host == prefix.url.host else { return }
-                links.removeAll { NSIntersectionRange($0.range, range).length > 0 }
-                links.append((range: range, url: url))
+                extensions.append((range: range, url: url))
+            }
+            if !extensions.isEmpty {
+                var merged: [(range: NSRange, url: URL)] = []
+                merged.reserveCapacity(links.count)
+                var extIdx = 0
+                for item in links {
+                    while extIdx < extensions.count,
+                          NSMaxRange(extensions[extIdx].range) <= item.range.location {
+                        merged.append(extensions[extIdx])
+                        extIdx += 1
+                    }
+                    if extIdx < extensions.count,
+                       NSIntersectionRange(item.range, extensions[extIdx].range).length > 0 {
+                        continue
+                    }
+                    merged.append(item)
+                }
+                while extIdx < extensions.count {
+                    merged.append(extensions[extIdx])
+                    extIdx += 1
+                }
+                links = merged
             }
         }
+
+        // Advance UTF-16, Character, and AttributedString cursors monotonically so linkification is linear.
+        var utf16Offset = 0
+        var utf16Index = text.utf16.startIndex
+        var charIndex = text.startIndex
+        var attrIndex = attributed.startIndex
+
         for match in links {
-            guard let strRange = Range(match.range, in: text) else { continue }
-            let start = text.distance(from: text.startIndex, to: strRange.lowerBound)
-            let length = text.distance(from: strRange.lowerBound, to: strRange.upperBound)
-            let lower = attributed.index(attributed.startIndex, offsetByCharacters: start)
-            let upper = attributed.index(lower, offsetByCharacters: length)
-            let attrRange = lower..<upper
+            let deltaStart = match.range.location - utf16Offset
+            guard deltaStart >= 0, match.range.length > 0 else { continue }
+            let lowerUTF16 = text.utf16.index(utf16Index, offsetBy: deltaStart)
+            let upperUTF16 = text.utf16.index(lowerUTF16, offsetBy: match.range.length)
+            utf16Offset = match.range.location + match.range.length
+            utf16Index = upperUTF16
+
+            guard let lowerStr = lowerUTF16.samePosition(in: text),
+                  let upperStr = upperUTF16.samePosition(in: text),
+                  lowerStr >= charIndex else { continue }
+            let gapChars = text.distance(from: charIndex, to: lowerStr)
+            let lowerAttr = attributed.index(attrIndex, offsetByCharacters: gapChars)
+            let matchChars = text.distance(from: lowerStr, to: upperStr)
+            let upperAttr = attributed.index(lowerAttr, offsetByCharacters: matchChars)
+            charIndex = upperStr
+            attrIndex = upperAttr
+
+            let attrRange = lowerAttr..<upperAttr
             guard attributed[attrRange].runs.allSatisfy({
                 $0.link == nil && $0.inlinePresentationIntent?.contains(.code) != true
             }), let safe = ClickURL.url(from: match.url.absoluteString) else { continue }

@@ -234,7 +234,7 @@ struct MessagePageView: View {
             let receipt = receipt
             return !AnswerSummary(receipt: receipt).isEmpty || receipt.showsClosed || !links.isEmpty
         }
-        return !items.isEmpty || replyAction != nil || offersAgentReply || hasStatusLine
+        return !items.isEmpty || replyAction != nil || offersAgentReply || hasStatusLine || detection.schema != nil
     }
 
     @ViewBuilder private var answerArea: some View {
@@ -261,7 +261,8 @@ struct MessagePageView: View {
                     AskLinks(items: links, run: run)
                 }
                 if let schema = openSchema {
-                    AskAnswerView(notification: notification, schema: schema, place: .page, sending: state.sending) { body, summary, written in
+                    AskAnswerView(notification: notification, schema: schema, place: .page,
+                                  sending: state.sending, sent: state.showsSent(), sentLabel: state.sentLabel()) { body, summary, written in
                         AgentReply.sendAnswer(body, summary: summary, written: written, to: notification, store: store)
                     }
                 } else if detection.schema != nil {
@@ -323,7 +324,8 @@ struct MessagePageView: View {
     private var runner: MessageActionRunner {
         MessageActionRunner(notification: notification,
                             openURL: { LinkOpener.open($0, browserURL: $browserURL, openURL: openURL) },
-                            onCopy: copied)
+                            onCopy: copied,
+                            store: store)
     }
 
     private func run(_ item: ActionBarItem) {

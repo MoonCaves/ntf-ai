@@ -270,11 +270,22 @@ class Store: ObservableObject {
                 if let token = transactions.last?.token { self.historyToken = token }
                 let changes = transactions.filter { $0.author != localAuthor }.compactMap { $0.objectIDNotification().userInfo }
                 self.context.perform {
+                    var updatedNotificationIDs = Set<NSManagedObjectID>()
                     for change in changes {
+                        if let updated = change[NSUpdatedObjectIDsKey] as? Set<NSManagedObjectID> {
+                            for id in updated where id.entity.name == "Notification" {
+                                updatedNotificationIDs.insert(id)
+                            }
+                        }
                         NSManagedObjectContext.mergeChanges(fromRemoteContextSave: change, into: [self.context])
                     }
                     self.context.processPendingChanges()
-                    if !changes.isEmpty { NotificationCenter.default.post(name: Store.didChangeRemotely, object: nil) }
+                    if !changes.isEmpty {
+                        let userInfo: [AnyHashable: Any]? = updatedNotificationIDs.isEmpty
+                            ? nil
+                            : [Store.remoteUpdatedNotificationIDsKey: updatedNotificationIDs]
+                        NotificationCenter.default.post(name: Store.didChangeRemotely, object: nil, userInfo: userInfo)
+                    }
                     completion?()
                 }
             } catch {
@@ -294,6 +305,9 @@ class Store: ObservableObject {
     static let didResetHistory = Foundation.Notification.Name("ntfy.storeDidResetHistory")
     /// A batch read or merged extension history changed rows outside a view-context save.
     static let didChangeRemotely = Foundation.Notification.Name("ntfy.storeDidChangeRemotely")
+    /// UserInfo key carrying `Set<NSManagedObjectID>` of Notification rows updated in another process
+    /// (e.g. NSE sequence updates / agent reminders) that may not yet be registered in `viewContext`.
+    static let remoteUpdatedNotificationIDsKey = "remoteUpdatedNotificationIDs"
 
     /// Posted when the topic sort preference changes. Deliberately distinct from
     /// `didChangeRemotely`: no row moved, only presentation order, so only the subscription list
@@ -439,19 +453,32 @@ class Store: ObservableObject {
     /// round scheduled to act on it. Because `reconcile` reads the generation through this same
     /// queue before it reads anything else, a round now either captures the old generation (and has
     /// its confirmations rejected) or the new one (and sees fully reset state).
-    func invalidateAllFcmSubscriptions(resettingAlso resetOtherState: () -> Void) {
+    @discardableResult
+    func invalidateAllFcmSubscriptions(resettingAlso resetOtherState: () -> Void) -> Bool {
+        var succeeded = false
         context.performAndWait {
             fcmGenerationValue &+= 1
-            resetOtherState()
-            let subscriptions = (try? context.fetch(Subscription.fetchRequest())) ?? []
-            guard !subscriptions.isEmpty else { return }
-            subscriptions.forEach { $0.fcmSubscribed = false }
+            let subscriptions: [Subscription]
             do {
-                try context.save()
+                subscriptions = try context.fetch(Subscription.fetchRequest())
             } catch let error {
-                Log.w(Store.tag, "Cannot mark FCM subscriptions stale", error)
+                Log.w(Store.tag, "Cannot fetch subscriptions to mark FCM subscriptions stale", error)
+                return
             }
+            if !subscriptions.isEmpty {
+                subscriptions.forEach { $0.fcmSubscribed = false }
+                do {
+                    try context.save()
+                } catch let error {
+                    Log.w(Store.tag, "Cannot mark FCM subscriptions stale", error)
+                    rollbackAndRefresh()
+                    return
+                }
+            }
+            resetOtherState()
+            succeeded = true
         }
+        return succeeded
     }
 
     /// Runs `body` only if `generation` is still current, atomically with respect to
@@ -1645,6 +1672,7 @@ class Store: ObservableObject {
             } catch let error {
                 Log.w(Store.tag, "Cannot store notifications (fromMessages)", error)
                 rollbackAndRefresh()
+                stored = .saveFailed
             }
         }
         switch stored {
@@ -1717,6 +1745,17 @@ class Store: ObservableObject {
                 return
             }
             guard !messages.isEmpty else {
+                if request.since == nil && subscription.sequenceReconcile {
+                    subscription.sequenceReconcile = false
+                    do {
+                        try context.save()
+                    } catch let error {
+                        Log.w(Store.tag, "Cannot clear sequenceReconcile on empty reconciliation poll", error)
+                        rollbackAndRefresh()
+                        newMessages = nil
+                        return
+                    }
+                }
                 newMessages = []
                 return
             }
@@ -1852,6 +1891,53 @@ class Store: ObservableObject {
         encryptionKeyState(baseUrl: baseUrl, topic: topic).key
     }
 
+    /// Encryption key state for a full topic URL (such as a `reply-v1` destination).
+    func topicKeyState(forTopicURL url: URL) -> TopicKeyState {
+        let target = normalizeBaseUrl(HostedServer.requestURL(url).absoluteString)
+        var state = TopicKeyState.notEncrypted
+        context.performAndWait {
+            let subscriptions = (try? context.fetch(Subscription.fetchRequest())) ?? []
+            for subscription in subscriptions {
+                guard let baseUrl = subscription.baseUrl, let topic = subscription.topic else { continue }
+                let raw = topicUrl(baseUrl: HostedServer.canonicalBaseURL(baseUrl), topic: topic)
+                let candidate = normalizeBaseUrl(raw)
+                if candidate == target {
+                    state = topicKeyState(for: subscription)
+                    return
+                }
+            }
+        }
+        return state
+    }
+
+    /// Returns the stored base URL of a server where the user has a subscription whose server prefix
+    /// matches `url` (a topic URL with one final topic segment), or nil if the user is not subscribed
+    /// to that server. Used to scope saved credentials strictly to banner replies on subscribed servers.
+    func subscribedBaseUrl(forTopicURL url: URL) -> String? {
+        guard var components = URLComponents(url: HostedServer.requestURL(url), resolvingAgainstBaseURL: false) else { return nil }
+        let segments = components.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.first == "", segments.count >= 2 else { return nil }
+        let baseSegments = segments.dropLast()
+        components.percentEncodedPath = baseSegments.count <= 1 ? "" : baseSegments.joined(separator: "/")
+        components.query = nil
+        components.fragment = nil
+        guard let parentURL = components.url else { return nil }
+        let targetBase = normalizeBaseUrl(HostedServer.canonicalBaseURL(parentURL.absoluteString))
+        var matched: String?
+        context.performAndWait {
+            let subscriptions = (try? context.fetch(Subscription.fetchRequest())) ?? []
+            for subscription in subscriptions {
+                guard let baseUrl = subscription.baseUrl else { continue }
+                let candidate = normalizeBaseUrl(HostedServer.canonicalBaseURL(baseUrl))
+                if candidate == targetBase {
+                    matched = baseUrl
+                    return
+                }
+            }
+        }
+        return matched
+    }
+
     /// What the encryption settings screen shows. Reads the Keychain only for flagged topics.
     func encryptionPasswordState(for subscription: Subscription) -> TopicPasswordState {
         guard subscription.encrypted else { return .off }
@@ -1956,21 +2042,26 @@ class Store: ObservableObject {
         var opened = 0
         var removed = false
         var openedIVs = Set<String>()
+        var pendingAcks: [(key: String, record: AgentAck.Record)] = []
+        var pendingAnswers: [(key: String, answer: AgentAck.SeenAnswer)] = []
+        var pendingDismissals: [(key: String, dismissal: AgentAck.SeenDismissal)] = []
+        var removals: [SequenceRemoval] = []
         context.performAndWait {
             guard let topic = subscription.topic else { return }
-            let request = Notification.fetchRequest()
-            request.predicate = NSPredicate(
-                format: "subscription == %@ AND encryption == %d",
-                subscription, NotificationEncryption.locked.rawValue
-            )
-            request.sortDescriptors = [NSSortDescriptor(key: "time", ascending: true)] // keep the earliest copy
+            let baseUrl = subscription.baseUrl ?? ""
+            let allRequest = Notification.fetchRequest()
+            allRequest.predicate = NSPredicate(format: "subscription == %@", subscription)
+            allRequest.sortDescriptors = [NSSortDescriptor(key: "time", ascending: true)] // keep the earliest copy
             do {
-                for notification in try context.fetch(request) {
-                    guard let ciphertext = notification.ciphertext, let id = notification.id else { continue }
+                let allRows = try context.fetch(allRequest)
+                let lockedRows = allRows.filter { $0.encryption == NotificationEncryption.locked.rawValue }
+                for notification in lockedRows {
+                    guard !notification.isDeleted, let ciphertext = notification.ciphertext, let id = notification.id else { continue }
                     // Only the envelope: everything shown comes from the authenticated payload.
                     let outer = Message(
                         id: id, time: notification.time, event: "message", topic: topic,
-                        message: ciphertext
+                        message: ciphertext,
+                        sequenceID: notification.sequenceID
                     )
                     let ingested = TopicEncryption.ingest(outer, key: key)
                     guard ingested.encryption == .decrypted else { continue }
@@ -1995,9 +2086,64 @@ class Store: ObservableObject {
                     notification.encryption = NotificationEncryption.decrypted.rawValue
                     notification.ciphertext = nil
                     opened += 1
+
+                    let sequence = message.sequence
+                    if AgentAck.isAck(tags: message.tags) {
+                        if let question = allRows.first(where: {
+                            !$0.isDeleted && $0 !== notification
+                                && ($0.sequenceID.flatMap { $0.isEmpty ? nil : $0 } ?? $0.id) == sequence
+                                && !AgentAck.isAck(tags: parseAllTags($0.tags))
+                        }), let version = question.id {
+                            pendingAcks.append((AckLog.key(baseUrl: baseUrl, topic: topic, sequence: sequence),
+                                                AgentAck.Record(id: message.id, time: message.time,
+                                                                note: AgentAck.note(fromBody: message.message),
+                                                                answer: AgentAck.answer(fromBody: message.message),
+                                                                version: version)))
+                            question.read = true
+                            removals.append(SequenceRemoval(baseUrl: baseUrl, topic: topic,
+                                                            sequence: sequence, throughTime: message.time, keepingID: message.id))
+                            context.delete(notification)
+                            removed = true
+                        } else {
+                            notification.read = true
+                        }
+                    } else if let target = DismissReceipt.dismissedSequence(tags: message.tags) {
+                        if let question = questionRow(answeredBy: target, in: allRows),
+                           let version = question.id, message.time >= question.time {
+                            pendingDismissals.append((AckLog.key(baseUrl: baseUrl, topic: topic, sequence: target),
+                                                      AgentAck.SeenDismissal(id: message.id, time: message.time, version: version)))
+                            question.read = true
+                            removals.append(SequenceRemoval(baseUrl: baseUrl, topic: topic,
+                                                            sequence: target, throughTime: message.time, keepingID: message.id))
+                            context.delete(notification)
+                            removed = true
+                        } else {
+                            notification.read = true
+                        }
+                    } else if let target = AnswerMessage.answeredSequence(tags: message.tags) {
+                        if let question = questionRow(answeredBy: target, in: allRows),
+                           let version = question.id, message.time >= question.time {
+                            let words = AnswerMessage.words(body: message.message ?? "", questionActions: question.actionsList())
+                            pendingAnswers.append((AckLog.key(baseUrl: baseUrl, topic: topic, sequence: target),
+                                                   AgentAck.SeenAnswer(id: message.id, time: message.time, label: words.label,
+                                                                       written: words.written, version: version, verified: true)))
+                            question.read = true
+                            removals.append(SequenceRemoval(baseUrl: baseUrl, topic: topic,
+                                                            sequence: target, throughTime: message.time, keepingID: message.id))
+                            context.delete(notification)
+                            removed = true
+                        } else {
+                            notification.read = true
+                        }
+                    } else if let target = AnswerMessage.replySequence(tags: message.tags),
+                              questionRow(answeredBy: target, in: allRows) != nil {
+                        notification.read = true
+                    }
                 }
                 if opened > 0 || removed {
                     try context.save()
+                    ackLog.apply(records: pendingAcks, answers: pendingAnswers, dismissals: pendingDismissals)
+                    removals.forEach(notificationRemover)
                 }
             } catch let error {
                 Log.w(Store.tag, "Cannot retry decryption", error)
@@ -2032,9 +2178,14 @@ class Store: ObservableObject {
         // a URLSession completion, so the fetch/insert/save must be hopped onto the context's queue.
         context.performAndWait {
             let normalized = normalizeBaseUrl(baseUrl)
+            let existing: User?
+            do {
+                existing = try fetchUser(baseUrl: normalized)
+            } catch { return }
+            let credentialKey = existing?.baseUrl ?? normalized
             var previousPassword: String?
             if password != nil {
-                switch credentialStore.readPassword(baseUrl: normalized) {
+                switch credentialStore.readPassword(baseUrl: credentialKey) {
                 case .found(let previous): previousPassword = previous
                 case .notFound: break
                 case .failed: return // Cannot safely replace a credential we cannot restore.
@@ -2043,9 +2194,9 @@ class Store: ObservableObject {
             do {
                 // Write before inserting or mutating a row. Failure leaves the editor's user intact
                 // and creates no orphan account that would silently poll without a password.
-                if let password, !credentialStore.setPassword(password, baseUrl: normalized) { return }
-                let user = try fetchUser(baseUrl: normalized) ?? User(context: context)
-                user.baseUrl = normalized
+                if let password, !credentialStore.setPassword(password, baseUrl: credentialKey) { return }
+                let user = existing ?? User(context: context)
+                user.baseUrl = credentialKey
                 user.username = username
                 // The password goes to the Keychain, never to Core Data. The column stays on the
                 // entity only so old stores can be migrated and cleared — see
@@ -2057,7 +2208,7 @@ class Store: ObservableObject {
                 saved = true
             } catch let error {
                 Log.w(Store.tag, "Cannot store user", error)
-                if password != nil, !credentialStore.setPassword(previousPassword, baseUrl: normalized) {
+                if password != nil, !credentialStore.setPassword(previousPassword, baseUrl: credentialKey) {
                     Log.w(Store.tag, "Cannot restore credential after account save failed")
                 }
                 rollbackAndRefresh()
@@ -2077,18 +2228,19 @@ class Store: ObservableObject {
             do {
                 existing = try fetchUser(baseUrl: normalized)
             } catch { return }
-            let previous = credentialStore.readCredential(baseUrl: normalized, username: existing?.username ?? "")
+            let credentialKey = existing?.baseUrl ?? normalized
+            let previous = credentialStore.readCredential(baseUrl: credentialKey, username: existing?.username ?? "")
             if case .failed = previous { return }
             let user = existing ?? User(context: context)
             if existing == nil {
-                user.baseUrl = normalized
+                user.baseUrl = credentialKey
                 user.username = ""
                 user.password = ""
             }
             if let legacy = user.password, !legacy.isEmpty {
                 // An older, pre-Keychain row must keep its original secret until migration saves.
                 if case .notFound = previous,
-                   !credentialStore.setCredential(.basic(username: user.username ?? "", password: legacy), baseUrl: normalized) {
+                   !credentialStore.setCredential(.basic(username: user.username ?? "", password: legacy), baseUrl: credentialKey) {
                     return
                 }
                 user.password = ""
@@ -2101,7 +2253,7 @@ class Store: ObservableObject {
                 rollbackAndRefresh()
                 return
             }
-            guard credentialStore.setCredential(credential, baseUrl: normalized) else {
+            guard credentialStore.setCredential(credential, baseUrl: credentialKey) else {
                 if existing == nil {
                     context.delete(user)
                     do { try context.save() } catch { rollbackAndRefresh() }
@@ -2552,12 +2704,43 @@ class Store: ObservableObject {
         return try context.fetch(fetchRequest).first
     }
 
-    /// The account for this exact stored server address.
+    /// Canonicalizes scheme/host case and strips default ports (`:443` / `:80`) for origin-equivalent
+    /// user lookups without mutating `normalizeBaseUrl` (whose exact spelling is used in topic hashes).
+    private static func canonicalOriginKey(_ baseUrl: String) -> String? {
+        let normalized = normalizeBaseUrl(baseUrl)
+        guard let parts = URLComponents(string: normalized),
+              let scheme = parts.scheme?.lowercased(), !scheme.isEmpty,
+              let host = parts.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        let defaultPort = scheme == "https" ? 443 : (scheme == "http" ? 80 : nil)
+        let portSegment: String
+        if let port = parts.port, port != defaultPort {
+            portSegment = ":\(port)"
+        } else {
+            portSegment = ""
+        }
+        var path = parts.path
+        while path.hasSuffix("/") { path.removeLast() }
+        return "\(scheme)://\(host)\(portSegment)\(path)"
+    }
+
+    /// The account for this stored server address, matching exact spelling first and falling back
+    /// to case-insensitive host and default-port equivalence (`HTTPS://Host:443` == `https://host`).
     private func fetchUser(baseUrl: String) throws -> User? {
+        let normalized = normalizeBaseUrl(baseUrl)
         let request = User.fetchRequest()
-        request.predicate = NSPredicate(format: "baseUrl = %@", normalizeBaseUrl(baseUrl))
+        request.predicate = NSPredicate(format: "baseUrl = %@", normalized)
         request.fetchLimit = 1
-        return try context.fetch(request).first
+        if let exact = try context.fetch(request).first {
+            return exact
+        }
+        guard let targetKey = Self.canonicalOriginKey(normalized) else { return nil }
+        let allRequest = User.fetchRequest()
+        allRequest.sortDescriptors = [NSSortDescriptor(key: "baseUrl", ascending: true)]
+        return try context.fetch(allRequest).first { user in
+            user.baseUrl.flatMap(Self.canonicalOriginKey) == targetKey
+        }
     }
 
     /// Called on the context's queue. The chosen account supplies both the legacy username and
@@ -2603,6 +2786,27 @@ class Store: ObservableObject {
         return min(5, max(1, priority))
     }
 
+    /// Encodes `SequenceState.seenIDs` as a JSON string array so IDs containing commas or other
+    /// punctuation round-trip losslessly without a Core Data schema change.
+    static func encodeSeenIDs(_ ids: Set<String>) -> String {
+        guard let data = try? JSONEncoder().encode(ids.sorted()),
+              let json = String(data: data, encoding: .utf8) else {
+            return ids.sorted().joined(separator: ",")
+        }
+        return json
+    }
+
+    /// Reads both the JSON string-array encoding and the legacy comma-joined format already stored
+    /// on devices from earlier versions.
+    static func decodeSeenIDs(_ raw: String?) -> Set<String> {
+        guard let raw, !raw.isEmpty else { return [] }
+        if raw.first == "[",
+           let decoded = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) {
+            return Set(decoded)
+        }
+        return Set(raw.split(separator: ",").map(String.init))
+    }
+
     /// Apply the ordered server stream transactionally. Controls are metadata, never message rows.
     /// Seen event ids and tombstones survive row deletion, preventing overlapping polls from reviving
     /// a deleted version. States belong to the subscription and are cascaded on unsubscribe.
@@ -2636,6 +2840,11 @@ class Store: ObservableObject {
         var presentations: [Message] = []
         var pendingFileCleanup = Set<String>()
         var removals: [SequenceRemoval] = []
+        var pendingAcks: [(key: String, record: AgentAck.Record)] = []
+        var pendingAnswers: [(key: String, answer: AgentAck.SeenAnswer)] = []
+        var pendingDismissals: [(key: String, dismissal: AgentAck.SeenDismissal)] = []
+        var pendingAlerts: [(key: String, id: String, at: Date)] = []
+        var pendingResets = Set<String>()
         var traversed = Set<String>()
         var batchIVs = Set<String>()
 
@@ -2652,7 +2861,7 @@ class Store: ObservableObject {
                 row?.sequenceKey = sequenceKey
             }
             let state = states[sequence]
-            let seen = Set((state?.value(forKey: "seenIDs") as? String ?? "").split(separator: ",").map(String.init))
+            let seen = Self.decodeSeenIDs(state?.value(forKey: "seenIDs") as? String)
             let lastID = state?.value(forKey: "eventID") as? String
             let lastTime = state?.value(forKey: "time") as? Int64 ?? row?.time ?? 0
             let lastEvent = state?.value(forKey: "event") as? String
@@ -2685,7 +2894,7 @@ class Store: ObservableObject {
             next.setValue(message.time, forKey: "time")
             next.setValue(Date(), forKey: "storedAt")
             next.setValue(message.event, forKey: "event")
-            next.setValue((message.time == lastTime ? seen.union([message.id]) : Set([message.id])).sorted().joined(separator: ","), forKey: "seenIDs")
+            next.setValue(Self.encodeSeenIDs(message.time == lastTime ? seen.union([message.id]) : Set([message.id])), forKey: "seenIDs")
             states[sequence] = next
 
             if message.isControl {
@@ -2696,9 +2905,10 @@ class Store: ObservableObject {
                         // "Withdrawn by the agent", and leaves Waiting (SPEC 7). Its banner goes.
                         // An agent that confirmed the answer and then cleaned up keeps its ack.
                         let ackKey = AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: sequence)
-                        if ackLog.record(forKey: ackKey, version: version) == nil {
-                            ackLog.save(AgentAck.Record(id: message.id, time: message.time, version: version, withdrawn: true),
-                                        forKey: ackKey)
+                        let alreadyAcked = ackLog.record(forKey: ackKey, version: version) != nil
+                            || pendingAcks.contains { $0.key == ackKey && $0.record.version == version }
+                        if !alreadyAcked {
+                            pendingAcks.append((ackKey, AgentAck.Record(id: message.id, time: message.time, version: version, withdrawn: true)))
                         }
                         row.read = true
                     } else {
@@ -2711,10 +2921,13 @@ class Store: ObservableObject {
             } else if AgentAck.isAck(tags: message.tags), let row, !AgentAck.isAck(tags: parseAllTags(row.tags)), let version = row.id {
                 // An ack confirms the question on its sequence; it never replaces it. The question
                 // keeps its row, leaves Waiting, and its banner goes. The ack itself is never presented.
-                ackLog.save(AgentAck.Record(id: message.id, time: message.time,
-                                            note: AgentAck.note(fromBody: message.message),
-                                            answer: AgentAck.answer(fromBody: message.message), version: version),
-                            forKey: AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: sequence))
+                // One the log already holds (a `since=all` re-poll) isn't queued for another write.
+                let ackKey = AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: sequence)
+                if ackLog.record(forKey: ackKey, version: version)?.id != message.id {
+                    pendingAcks.append((ackKey, AgentAck.Record(id: message.id, time: message.time,
+                                                                note: AgentAck.note(fromBody: message.message),
+                                                                answer: AgentAck.answer(fromBody: message.message), version: version)))
+                }
                 row.read = true
                 removals.append(SequenceRemoval(baseUrl: subscription.baseUrl ?? "", topic: message.topic,
                                                 sequence: sequence, throughTime: message.time, keepingID: message.id))
@@ -2725,8 +2938,8 @@ class Store: ObservableObject {
                 // From 1.33: the person cleared the question from Waiting on you, on this device or
                 // another (`DismissReceipt`). Like an ack it leaves Waiting everywhere and reads as
                 // read; its buttons stay. The receipt gets no row of its own and never alerts.
-                ackLog.saveDismissal(AgentAck.SeenDismissal(id: message.id, time: message.time, version: version),
-                                     forKey: AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: target))
+                pendingDismissals.append((AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: target),
+                                          AgentAck.SeenDismissal(id: message.id, time: message.time, version: version)))
                 question.read = true
                 removals.append(SequenceRemoval(baseUrl: subscription.baseUrl ?? "", topic: message.topic,
                                                 sequence: target, throughTime: message.time, keepingID: message.id))
@@ -2741,9 +2954,9 @@ class Store: ObservableObject {
                 // the question says "Answered", not "You answered", and keeps its banner and reminders.
                 let verified = item.encryption == .decrypted
                 let words = AnswerMessage.words(body: message.message ?? "", questionActions: question.actionsList())
-                ackLog.saveAnswer(AgentAck.SeenAnswer(id: message.id, time: message.time, label: words.label,
-                                                      written: words.written, version: version, verified: verified),
-                                  forKey: AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: target))
+                pendingAnswers.append((AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: target),
+                                       AgentAck.SeenAnswer(id: message.id, time: message.time, label: words.label,
+                                                           written: words.written, version: version, verified: verified)))
                 if verified {
                     question.read = true
                     removals.append(SequenceRemoval(baseUrl: subscription.baseUrl ?? "", topic: message.topic,
@@ -2753,10 +2966,25 @@ class Store: ObservableObject {
             } else {
                 let notification = row ?? Notification(context: context)
                 message.isUpdate = row != nil
-                if let row, reminderAlerts(message, replacing: row, subscription: subscription) {
-                    // The agent's reminder on a question still waiting: it alerts again (SPEC 7).
-                    message.isUpdate = false
-                    row.read = false
+                if let row {
+                    let remKey = AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: message.sequence)
+                    let msgTags = message.tags ?? []
+                    let msgActions = message.actions ?? []
+                    if let alertDate = reminderAlertTime(message, replacing: row, subscription: subscription,
+                                                         pendingAcks: pendingAcks, pendingAnswers: pendingAnswers,
+                                                         pendingDismissals: pendingDismissals,
+                                                         pendingAlerts: pendingAlerts, pendingResets: pendingResets) {
+                        // The agent's reminder on a question still waiting: it alerts again (SPEC 7).
+                        pendingAlerts.append((key: remKey, id: message.id, at: alertDate))
+                        message.isUpdate = false
+                        row.read = false
+                    } else if message.id != row.id,
+                              AgentQuestion.isAgentQuestion(tags: msgTags, actions: msgActions),
+                              AgentDeadline(tags: msgTags, actions: msgActions).reminder == nil {
+                        // A new non-reminder question reusing this sequence_id starts with a fresh reminder budget.
+                        pendingResets.insert(remKey)
+                        pendingAlerts.removeAll { $0.key == remKey }
+                    }
                 }
                 if row == nil { notification.read = false }
                 else {
@@ -2800,6 +3028,10 @@ class Store: ObservableObject {
         // Capture before save invalidates deleted objects. Later events may reuse a cached path.
         let retainedPaths = Set(rows.filter { !$0.isDeleted }.compactMap(\.attachmentLocalPath))
         try context.save()
+        // One locked write per log for the whole batch (REVIEW-ROUND2 S-A); an ack write that fails
+        // is kept in the ack log's retry list, so its question still leaves Waiting (S-C).
+        ackLog.apply(records: pendingAcks, answers: pendingAnswers, dismissals: pendingDismissals)
+        reminderLog.apply(resets: pendingResets, alerts: pendingAlerts)
         pendingFileCleanup.subtracting(retainedPaths).forEach { try? FileManager.default.removeItem(atPath: $0) }
         if !presentations.isEmpty {
             quietAlerts.received(identity: subscription.objectID.uriRepresentation().absoluteString)
@@ -2823,32 +3055,51 @@ class Store: ObservableObject {
         }
     }
 
-    /// Whether `message`, an update of the stored question `row`, is a reminder that may alert, and
-    /// if so records the alert. A version already approved (the same push and poll) stays approved.
-    private func reminderAlerts(_ message: Message, replacing row: Notification, subscription: Subscription) -> Bool {
+    /// Returns the alert timestamp when `message`, an update of the stored question `row`, is a
+    /// reminder that may alert (without mutating `reminderLog` until `context.save()` succeeds).
+    private func reminderAlertTime(
+        _ message: Message,
+        replacing row: Notification,
+        subscription: Subscription,
+        pendingAcks: [(key: String, record: AgentAck.Record)] = [],
+        pendingAnswers: [(key: String, answer: AgentAck.SeenAnswer)] = [],
+        pendingDismissals: [(key: String, dismissal: AgentAck.SeenDismissal)] = [],
+        pendingAlerts: [(key: String, id: String, at: Date)] = [],
+        pendingResets: Set<String> = []
+    ) -> Date? {
         let key = AckLog.key(baseUrl: subscription.baseUrl ?? "", topic: message.topic, sequence: message.sequence)
-        if reminderLog.isAlerting(id: message.id, key: key) { return true }
         let now = reminderClock()
+        if (!pendingResets.contains(key) && reminderLog.isAlerting(id: message.id, key: key))
+            || pendingAlerts.contains(where: { $0.key == key && $0.id == message.id }) {
+            return now
+        }
         let tags = message.tags ?? []
         // The schema's `rem`, or from 1.33 a `rem-<n>` tag on a question without one.
-        guard AgentQuestion.isAgentQuestion(tags: tags, actions: message.actions ?? []) else { return false }
+        guard AgentQuestion.isAgentQuestion(tags: tags, actions: message.actions ?? []) else { return nil }
         let next = AgentDeadline(tags: tags, actions: message.actions ?? [])
         let previousActions = row.actionsList()
         let previousTags = parseAllTags(row.tags)
         let previous = AgentDeadline(tags: previousTags, actions: previousActions)
         let version = row.id
+        let acked = ackLog.record(forKey: key, version: version) != nil
+            || pendingAcks.contains { $0.key == key && (version == nil || $0.record.version == version) }
+        let dismissed = ackLog.dismissal(forKey: key, version: version) != nil
+            || pendingDismissals.contains { $0.key == key && (version == nil || $0.dismissal.version == version) }
+        let verifiedAnswer = ackLog.answer(forKey: key, version: version)?.verified == true
+            || pendingAnswers.contains { $0.key == key && (version == nil || $0.answer.version == version) && $0.answer.verified == true }
         let waiting = !row.isDeleted && AgentQuestion.isAgentQuestion(tags: previousTags, actions: previousActions)
-            && ackLog.record(forKey: key, version: version) == nil
-            && ackLog.dismissal(forKey: key, version: version) == nil
+            && !acked
+            && !dismissed
             && !AnswerLogReader.answered(key: key, version: version, defaults: reminderDefaults)
-            && ackLog.answer(forKey: key, version: version)?.verified != true
+            && !verifiedAnswer
             && !previous.isExpired(now: now)
             && now.timeIntervalSince(row.date()) < 7 * 24 * 3600 // WaitingRule.maxAge, app-only
+        let storedAlerts = pendingResets.contains(key) ? [] : (reminderLog.record(forKey: key)?.alerts ?? [])
+        let batchAlerts = pendingAlerts.filter { $0.key == key }.map(\.at)
         guard AgentReminder.alerts(next: next, previous: previous, waiting: waiting,
-                                   priorAlerts: reminderLog.record(forKey: key)?.alerts ?? [],
-                                   enabled: AgentReminder.isOn(reminderDefaults), now: now) else { return false }
-        reminderLog.recordAlert(id: message.id, key: key, at: now)
-        return true
+                                   priorAlerts: storedAlerts + batchAlerts,
+                                   enabled: AgentReminder.isOn(reminderDefaults), now: now) else { return nil }
+        return now
     }
 
     private func populate(_ notification: Notification, from item: IngestedMessage) {

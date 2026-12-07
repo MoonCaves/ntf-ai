@@ -161,7 +161,13 @@ class NotificationService: UNNotificationServiceExtension {
     private func alertingFallback(_ request: UNNotificationRequest) -> UNMutableNotificationContent? {
         guard let content = fallbackContent(request).mutableCopy() as? UNMutableNotificationContent else { return nil }
         let message = Message.from(userInfo: content.userInfo)
-        if let message, AgentAck.isAck(tags: message.tags) { return content }
+        if let message, AgentAck.isAck(tags: message.tags) {
+            // Silent even if the extension expires before the message is handled (R3 N-2).
+            content.sound = nil
+            content.interruptionLevel = .passive
+            content.relevanceScore = 0
+            return content
+        }
         let mapped = message ?? Message(id: "", time: 0, event: "message", topic: "")
         content.configureInterruption(message: mapped, criticalEnabled: false, criticalAuthorized: false)
         // A mute or quiet hours holds even before the store opens: the app keeps a small policy
@@ -279,6 +285,13 @@ class NotificationService: UNNotificationServiceExtension {
         }
     }
     
+    /// The fallback banner when the message can't be stored. Never the raw `content`: for an ack push on an
+    /// end-to-end encrypted topic that would be ciphertext.
+    private func safeFallback(_ request: UNNotificationRequest, _ content: UNMutableNotificationContent) -> UNNotificationContent {
+        if let best = bestAttemptContent, best !== content { return best }
+        return fallbackContent(request)
+    }
+
     private func handleMessage(_ request: UNNotificationRequest, _ content: UNMutableNotificationContent, _ baseUrl: String, _ received: Message) {
         if received.event == "message" { alertIdentity = (received, baseUrl) }
         if AgentAck.isAck(tags: received.tags) {
@@ -293,21 +306,34 @@ class NotificationService: UNNotificationServiceExtension {
         // message" placeholder), so the banner never shows ciphertext and matches the in-app row.
         guard let result = store?.ingest(pushedMessage: received, baseUrl: baseUrl, topic: received.topic) else {
             Log.w(tag, "Subscription \(topicUrl(baseUrl: baseUrl, topic: received.topic)) unknown")
-            deliver(fallbackContent(request))
+            deliver(safeFallback(request, content))
+            return
+        }
+        if case .saveFailed = result {
+            Log.w(tag, "Store failed to save message for \(topicUrl(baseUrl: baseUrl, topic: received.topic)); delivering safe fallback")
+            deliver(safeFallback(request, content))
             return
         }
         if case .reconcile(let poll) = result {
             let placeholder = NotificationHealth.fetchFailureContent(request.content, topic: received.topic, baseUrl: baseUrl, event: received.event)
             bestAttemptContent = placeholder
-            ApiService.shared.poll(poll, timeout: deadline.timeout(NotificationServiceTiming.pollTimeout, reserve: 3)) { messages, _ in
+            // Bound response size inside the NSE's 24 MB Jetsam limit so `?since=all` on a busy
+            // cache cannot OOM the extension and fall back to raw APNs ciphertext.
+            let nseReconcileMaxBytes = 2 * 1024 * 1024
+            ApiService.shared.poll(poll, timeout: deadline.timeout(NotificationServiceTiming.pollTimeout, reserve: 3),
+                                   maxResponseBytes: nseReconcileMaxBytes) { messages, _ in
                 // Handed off already (expiry): no store or presentation work after it.
                 guard self.isPending else { return }
                 guard let messages else { self.deliver(placeholder); return }
-                guard let presentations = Store.shared.save(notificationsFromMessages: messages, polledWith: poll) else {
+                guard let presentations = (self.store ?? Store.shared).save(notificationsFromMessages: messages, polledWith: poll) else {
                     self.deliver(placeholder)
                     return
                 }
                 if let latest = presentations.last(where: { $0.sequence == received.sequence }) {
+                    if latest.id != received.id {
+                        self.alertIdentity = (latest, baseUrl)
+                        self.alertClaim = nil
+                    }
                     self.handlePresentation(request, content, baseUrl, latest, reconciled: true)
                 } else {
                     self.deliverSynchronizationReceipt(content, baseUrl, received)

@@ -376,6 +376,118 @@ final class BackgroundHTTPActionTests: XCTestCase {
         }
     }
 
+    func testRegisteringSecondCategoryDoesNotPruneInFlightCategory() {
+        let actionsA = [action(id: "approve-in-flight-\(UUID().uuidString)"), action(id: "deny-in-flight-\(UUID().uuidString)")]
+        let catA = UNNotificationCategory(
+            identifier: UNMutableNotificationContent.actionCategoryIdentifier(for: actionsA, onMac: false),
+            actions: UNMutableNotificationContent.notificationActions(for: actionsA, onMac: false),
+            intentIdentifiers: [], options: .customDismissAction)
+        let dismiss = UNNotificationCategory(
+            identifier: UNMutableNotificationContent.categoryPrefix + "dismiss",
+            actions: [], intentIdentifiers: [], options: .customDismissAction)
+        let actionsB = [action(id: "other-in-flight-\(UUID().uuidString)")]
+        let catB = UNNotificationCategory(
+            identifier: UNMutableNotificationContent.actionCategoryIdentifier(for: actionsB, onMac: false),
+            actions: UNMutableNotificationContent.notificationActions(for: actionsB, onMac: false),
+            intentIdentifiers: [], options: .customDismissAction)
+
+        let addedA = expectation(description: "added catA")
+        UNMutableNotificationContent.writeCategories(adding: catA) { addedA.fulfill() }
+        wait(for: [addedA], timeout: 10)
+
+        let addedDismiss = expectation(description: "added dismiss while catA in flight")
+        UNMutableNotificationContent.writeCategories(adding: dismiss) { addedDismiss.fulfill() }
+        wait(for: [addedDismiss], timeout: 10)
+
+        let addedB = expectation(description: "added catB while catA in flight")
+        UNMutableNotificationContent.writeCategories(adding: catB) { addedB.fulfill() }
+        wait(for: [addedB], timeout: 10)
+
+        let read = expectation(description: "read categories")
+        UNUserNotificationCenter.current().getNotificationCategories { categories in
+            let ids = Set(categories.map(\.identifier))
+            XCTAssertTrue(ids.contains(catA.identifier), "concurrent plain/action delivery must not prune an in-flight category")
+            XCTAssertTrue(ids.contains(catB.identifier), "second in-flight category must be registered")
+            read.fulfill()
+        }
+        wait(for: [read], timeout: 5)
+    }
+
+    @MainActor
+    func testBackgroundHTTPActionDoesNotMutateSelectedBaseUrl() throws {
+        let server = try ActionLoopbackServer()
+        defer { server.stop() }
+        let ready = expectation(description: "listener ready")
+        server.start { ready.fulfill() }
+        wait(for: [ready], timeout: 5)
+        let received = expectation(description: "HTTP received")
+        server.received = { received.fulfill() }
+
+        let button = action(url: "http://127.0.0.1:\(server.port)/approve")
+        let delegate = AppDelegate()
+        delegate.beginNotificationBackgroundTask = { _ in UIBackgroundTaskIdentifier(rawValue: 61) }
+        delegate.endNotificationBackgroundTask = { _ in }
+        let done = expectation(description: "HTTP action completed")
+        delegate.handleNotificationResponse(userInfo: try userInfo([button]), actionIdentifier: button.id,
+                                            notificationId: UUID().uuidString) { done.fulfill() }
+        wait(for: [received], timeout: 5)
+        server.respond(status: 200)
+        wait(for: [done], timeout: 5)
+
+        if !ProcessInfo.processInfo.isiOSAppOnMac {
+            XCTAssertNil(delegate.selectedBaseUrl, "background iOS HTTP action must not navigate or rebuild TabView")
+            XCTAssertNil(delegate.selectedMessageSequence)
+        }
+
+        // Control: tapping the banner body itself must still navigate to the topic.
+        let tapped = expectation(description: "default tap completed")
+        delegate.handleNotificationResponse(userInfo: try userInfo([button]),
+                                            actionIdentifier: UNNotificationDefaultActionIdentifier,
+                                            notificationId: UUID().uuidString) { tapped.fulfill() }
+        wait(for: [tapped], timeout: 5)
+        XCTAssertNotNil(delegate.selectedBaseUrl, "tapping the notification body should still open the topic")
+    }
+
+    func testRepeatableHTTPActionReportsFailureAfterEarlierSuccess() throws {
+        let server = try ActionLoopbackServer()
+        defer { server.stop(); ActionExecutor.onActionResultForTesting = nil }
+        let ready = expectation(description: "listener ready")
+        server.start { ready.fulfill() }
+        wait(for: [ready], timeout: 5)
+
+        var results: [(Bool, String?)] = []
+        ActionExecutor.onActionResultForTesting = { _, ok, detail in results.append((ok, detail)) }
+
+        let button = action(id: "repeatable-\(UUID().uuidString)", url: "http://127.0.0.1:\(server.port)/approve")
+
+        // First press succeeds (200).
+        let req1 = expectation(description: "first request")
+        server.received = { req1.fulfill() }
+        let done1 = expectation(description: "first press done")
+        ActionExecutor.execute(button, repeatable: true) { done1.fulfill() }
+        wait(for: [req1], timeout: 5)
+        server.respond(status: 200)
+        wait(for: [done1], timeout: 5)
+        XCTAssertEqual(results.count, 1)
+        XCTAssertEqual(results.first?.0, true)
+
+        // Wait past repeatTapWindow (2s), then press again and fail (500).
+        let pause = expectation(description: "wait past repeatTapWindow")
+        DispatchQueue.main.asyncAfter(deadline: .now() + ActionExecutor.repeatTapWindow + 0.15) { pause.fulfill() }
+        wait(for: [pause], timeout: 5)
+
+        let req2 = expectation(description: "second request")
+        server.received = { req2.fulfill() }
+        let done2 = expectation(description: "second press done")
+        ActionExecutor.execute(button, repeatable: true) { done2.fulfill() }
+        wait(for: [req2], timeout: 5)
+        server.respond(status: 500)
+        wait(for: [done2], timeout: 5)
+
+        XCTAssertEqual(results.count, 2, "repeatable HTTP button must report a later failure instead of suppressing it for 10 minutes")
+        XCTAssertEqual(results.last?.0, false)
+    }
+
 }
 
 /// Operator, 2026-11-18: a plain ntfy button ("Toggle light", "Restart service") is meant to be pressed
@@ -424,7 +536,7 @@ final class RepeatableButtonTests: XCTestCase {
                        received: XCTestExpectation) {
         let key = AnswerKey(notification: row)
         let before = log.entry(for: key)?.at
-        MessageActionRunner(notification: row, openURL: { _ in }, answerLog: log).run(button)
+        MessageActionRunner(notification: row, openURL: { _ in }, answerLog: log, store: store).run(button)
         wait(for: [received], timeout: 5)
         server.respond(status: status)
         let logged = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -445,12 +557,15 @@ final class RepeatableButtonTests: XCTestCase {
         defer { server.stop() }
         let ready = expectation(description: "listener ready")
         server.start { ready.fulfill() }; wait(for: [ready], timeout: 5)
+        var removedBanners: [SequenceRemoval] = []
+        store.notificationRemover = { removedBanners.append($0) }
         let first = expectation(description: "first press"), second = expectation(description: "second press")
         var requests = 0
         server.received = { requests += 1; (requests == 1 ? first : second).fulfill() }
         let (row, button) = try row(port: server.port, label: "Toggle light", tags: ["bulb"])
 
         press(button, on: row, server: server, status: 200, received: first)
+        XCTAssertTrue(removedBanners.isEmpty, "a repeatable button must not remove its delivered banner on success")
         var state = AnswerState(notification: row, log: log, acks: acks)
         XCTAssertEqual(state.sentLabel(), "Toggle light", "the press shows its check")
         XCTAssertFalse(state.showsReceipt(now: Date().addingTimeInterval(3600)), "then the buttons come back, never a receipt")
@@ -459,6 +574,7 @@ final class RepeatableButtonTests: XCTestCase {
         pause(AnswerState.hold(locks: false))
         press(button, on: row, server: server, status: 400, received: second)
         XCTAssertEqual(requests, 2, "both presses reached the server")
+        XCTAssertEqual(server.count(for: "POST /approve"), 2, "both repeatable presses must reach POST /approve")
         state = AnswerState(notification: row, log: log, acks: acks)
         XCTAssertEqual(state.failedLabel, "Toggle light", "the latest press failed, and says so")
         XCTAssertFalse(state.showsReceipt(now: Date().addingTimeInterval(3600)))
@@ -474,6 +590,7 @@ final class RepeatableButtonTests: XCTestCase {
         let (row, button) = try row(port: server.port, label: "Approve", tags: ["agent"])
 
         press(button, on: row, server: server, status: 200, received: first)
+        XCTAssertEqual(server.count(for: "POST /approve"), 1, "agent question must send exactly one answer POST")
         let state = AnswerState(notification: row, log: log, acks: acks)
         XCTAssertEqual(state.sentLabel(), "Approve")
         XCTAssertTrue(state.showsReceipt(now: Date().addingTimeInterval(AnswerState.sentHold)), "the answer takes the buttons' place")
@@ -491,9 +608,13 @@ private final class ActionLoopbackServer {
     private let lock = NSLock()
     private var responded = false
     private var stopped = false
+    private var requestCounts: [String: Int] = [:]
     var received: () -> Void = {}
     var port: UInt16 { listener.port?.rawValue ?? 0 }
     var didRespond: Bool { lock.lock(); defer { lock.unlock() }; return responded }
+    func count(for methodAndPath: String) -> Int {
+        lock.lock(); defer { lock.unlock() }; return requestCounts[methodAndPath] ?? 0
+    }
     init() throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -503,7 +624,6 @@ private final class ActionLoopbackServer {
         listener.stateUpdateHandler = { if case .ready = $0 { ready() } }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self, !self.stopped else { connection.cancel(); return }
-            self.connection = connection
             connection.start(queue: self.queue)
             self.receive(connection)
         }
@@ -516,9 +636,20 @@ private final class ActionLoopbackServer {
             request.append(data ?? Data())
             if let delimiter = request.range(of: Data("\r\n".utf8)) {
                 let line = String(decoding: request[..<delimiter.lowerBound], as: UTF8.self)
-                XCTAssertEqual(line, "POST /approve HTTP/1.1")
+                let parts = line.split(separator: " ")
+                let methodAndPath = parts.count >= 2 ? "\(parts[0]) \(parts[1])" : line
+                self.lock.lock()
+                self.requestCounts[methodAndPath, default: 0] += 1
+                self.lock.unlock()
                 print("ACTION_HTTP_RECEIVED \(line)")
-                self.received()
+                if methodAndPath == "POST /approve" {
+                    self.connection = connection
+                    self.received()
+                } else {
+                    // Read-sync clear requests (PUT /<topic>/<seq>/clear) arrive alongside agent answers.
+                    connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8),
+                                    completion: .contentProcessed { _ in connection.cancel() })
+                }
             } else if !complete, error == nil, let data, !data.isEmpty {
                 self.receive(connection, buffered: request)
             }
@@ -804,5 +935,415 @@ extension BannerReplyTests {
             XCTAssertEqual(entry.label, action.label)
             XCTAssertEqual(entry.ok, ok)
         }
+    }
+    @MainActor
+    func testBannerAnswerRecordsMessageVersionSoReusedSequenceWaitsAgain() throws {
+        let (server, log, suite) = try answerFixture()
+        defer { server.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+
+        let button = Action(id: UUID().uuidString, action: "http", label: "Approve",
+                            url: "http://127.0.0.1:\(server.port)/answers",
+                            method: "POST", headers: nil, body: "reply:deploy:approve", clear: true)
+        let info: [AnyHashable: Any] = [
+            "id": "v1", "time": "1700000000", "event": "message", "topic": "deploys",
+            "base_url": "https://agents.example", "sequence_id": "deploy-gate", "tags": "agent",
+            "message": "Deploy v1?",
+            "actions": String(decoding: try JSONEncoder().encode([button]), as: UTF8.self),
+        ]
+        let delegate = AppDelegate()
+        delegate.answerLog = log
+        delegate.beginNotificationBackgroundTask = { _ in UIBackgroundTaskIdentifier(rawValue: 52) }
+        delegate.endNotificationBackgroundTask = { _ in }
+        let done = expectation(description: "banner answer completed")
+        delegate.handleNotificationResponse(userInfo: info, actionIdentifier: button.id,
+                                            notificationId: UUID().uuidString) { done.fulfill() }
+        wait(for: [done], timeout: 10)
+
+        let v1Key = AnswerKey(baseUrl: "https://agents.example", topic: "deploys", sequence: "deploy-gate", version: "v1")
+        let v1Entry = try XCTUnwrap(waitForEntry(log, v1Key))
+        XCTAssertEqual(v1Entry.messageId, "v1", "banner answer must record the answered message id")
+
+        let v2Key = AnswerKey(baseUrl: "https://agents.example", topic: "deploys", sequence: "deploy-gate", version: "v2")
+        XCTAssertNil(log.entry(for: v2Key), "a new question reusing sequence_id must not inherit v1's banner answer")
+        XCTAssertFalse(AnswerLogReader.answered(key: v2Key.id, version: "v2", defaults: UserDefaults(suiteName: suite)!),
+                       "reminders for v2 must not be silenced by v1's banner answer")
+    }
+
+    @MainActor
+    func testHandleNotificationResponseRefusesSecondAnswerOnAlreadyAnsweredAgentQuestion() throws {
+        let (server, log, suite) = try answerFixture()
+        defer { server.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+
+        var requests = 0
+        server.received = { _, _ in requests += 1 }
+
+        let approve = Action(id: UUID().uuidString, action: "http", label: "Approve",
+                             url: "http://127.0.0.1:\(server.port)/answers",
+                             method: "POST", headers: nil, body: "reply:q1:approve", clear: true)
+        let deny = Action(id: UUID().uuidString, action: "http", label: "Deny",
+                          url: "http://127.0.0.1:\(server.port)/answers",
+                          method: "POST", headers: nil, body: "reply:q1:deny", clear: true)
+        let key = AnswerKey(baseUrl: "https://agents.example", topic: "deploys", sequence: "q1", version: "m1")
+        log.record(key, AnswerEntry(kind: .tap, label: "Approve", text: nil, at: Date(), ok: true))
+
+        let info: [AnyHashable: Any] = [
+            "id": "m1", "time": "1700000000", "event": "message", "topic": "deploys",
+            "base_url": "https://agents.example", "sequence_id": "q1", "tags": "agent",
+            "message": "Deploy?",
+            "actions": String(decoding: try JSONEncoder().encode([approve, deny]), as: UTF8.self),
+        ]
+        let delegate = AppDelegate()
+        delegate.answerLog = log
+        delegate.beginNotificationBackgroundTask = { _ in UIBackgroundTaskIdentifier(rawValue: 53) }
+        delegate.endNotificationBackgroundTask = { _ in }
+        let done = expectation(description: "refused duplicate banner tap completes")
+        delegate.handleNotificationResponse(userInfo: info, actionIdentifier: deny.id,
+                                            notificationId: UUID().uuidString) { done.fulfill() }
+        wait(for: [done], timeout: 5)
+
+        XCTAssertEqual(requests, 0, "stale banner tap must not send a second/contradictory answer to an already-answered agent question")
+        XCTAssertEqual(log.entry(for: key)?.label, "Approve", "original answer must not be overwritten")
+    }
+
+    @MainActor
+    func testInAppAnswerRefusesDuplicateAndMarksReadAndRemovesDeliveredBanner() throws {
+        let (server, log, suite) = try answerFixture()
+        defer { server.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+
+        var requestCount = 0
+        server.received = { _, _ in requestCount += 1 }
+
+        let store = Store(inMemory: true, credentialStore: InMemoryCredentialStore())
+        store.saveNotificationRetention(.forever)
+        var removed: [SequenceRemoval] = []
+        store.notificationRemover = { removed.append($0) }
+        let subscription = store.saveSubscription(baseUrl: "https://agents.example", topic: "ops")
+
+        // Part A: AgentReply.sendAnswer and AgentReply.send refuse once already answered (including during 1.3s hold).
+        let askData = try JSONSerialization.data(withJSONObject: [
+            "v": 2, "kind": "choice", "options": [["k": "y", "l": "Yes"], ["k": "n", "l": "No"]]
+        ])
+        let askCarrier = Action(id: "ask", action: "view", label: "Answer",
+                                url: "https://ntf-ai.app/docs/agents#ask-v2=" + TopicEncryption.base64urlEncode(askData),
+                                method: nil, headers: nil, body: nil, clear: nil)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "ask-1", time: 1_800_000_000, event: "message", topic: "ops", message: "Ship?",
+                    tags: ["agent"], actions: [askCarrier], sequenceID: "seq-ask")
+        ], withSubscription: subscription)
+        let askFetch = ntfy.Notification.fetchRequest()
+        askFetch.predicate = NSPredicate(format: "id == %@", "ask-1")
+        let askRow = try XCTUnwrap(try store.context.fetch(askFetch).first)
+        let askKey = try XCTUnwrap(AnswerKey(notification: askRow))
+        log.record(askKey, AnswerEntry(kind: .tap, label: "Yes", text: nil, at: Date(), ok: true))
+
+        AgentReply.sendAnswer("n", summary: "No", to: askRow, store: store, log: log)
+        XCTAssertFalse(log.isSending(askKey), "AgentReply.sendAnswer must not start a second publish once already answered")
+        AgentReply.send("actually no", to: askRow, store: store, log: log)
+        XCTAssertFalse(log.isSending(askKey), "AgentReply.send must not start a second publish once already answered")
+
+        // Part B: Answering in-app marks read, removes delivered banners by sequence, and blocks a second button tap.
+        let approve = Action(id: UUID().uuidString, action: "http", label: "Approve",
+                             url: "http://127.0.0.1:\(server.port)/answers",
+                             method: "POST", headers: nil, body: "reply:q2:approve", clear: true)
+        let deny = Action(id: UUID().uuidString, action: "http", label: "Deny",
+                          url: "http://127.0.0.1:\(server.port)/answers",
+                          method: "POST", headers: nil, body: "reply:q2:deny", clear: true)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "m-inapp", time: 1_800_000_001, event: "message", topic: "ops", message: "Approve deploy?",
+                    tags: ["agent"], actions: [approve, deny], sequenceID: "seq-inapp")
+        ], withSubscription: subscription)
+        let inAppFetch = ntfy.Notification.fetchRequest()
+        inAppFetch.predicate = NSPredicate(format: "id == %@", "m-inapp")
+        let inAppRow = try XCTUnwrap(try store.context.fetch(inAppFetch).first)
+        let inAppKey = try XCTUnwrap(AnswerKey(notification: inAppRow))
+        XCTAssertFalse(inAppRow.read)
+
+        let runner = MessageActionRunner(notification: inAppRow, openURL: { _ in }, answerLog: log, store: store)
+        runner.run(approve)
+        let entry = try XCTUnwrap(waitForEntry(log, inAppKey))
+        XCTAssertTrue(entry.ok)
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertTrue(inAppRow.read, "answering a question in-app must mark the notification read")
+        XCTAssertTrue(removed.contains { $0.topic == "ops" && $0.sequence == "seq-inapp" },
+                      "answering a question in-app must remove its delivered banners by sequence")
+
+        runner.run(deny)
+        let settle = expectation(description: "settle")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { settle.fulfill() }
+        wait(for: [settle], timeout: 2)
+        XCTAssertEqual(requestCount, 1, "tapping a second answer button during the hold window must not send a second request")
+    }
+
+    @MainActor
+    func testUnverifiedPlaintextReplyAndStaleLegacyEntryDoNotBlockNewQuestion() throws {
+        let (server, log, suite) = try answerFixture()
+        defer { server.stop(); UserDefaults().removePersistentDomain(forName: suite) }
+
+        var requestCount = 0
+        server.received = { _, _ in requestCount += 1 }
+
+        let store = Store(inMemory: true, credentialStore: InMemoryCredentialStore())
+        store.saveNotificationRetention(.forever)
+        let subscription = store.saveSubscription(baseUrl: "https://agents.example", topic: "ops")
+
+        // 1. An unverified plaintext SeenAnswer on a plain topic must NOT block answering.
+        let approve1 = Action(id: UUID().uuidString, action: "http", label: "Approve",
+                              url: "http://127.0.0.1:\(server.port)/answers",
+                              method: "POST", headers: nil, body: "reply:q-unv:approve", clear: true)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "m-unv", time: 1_800_000_010, event: "message", topic: "ops", message: "Deploy?",
+                    tags: ["agent"], actions: [approve1], sequenceID: "q-unv")
+        ], withSubscription: subscription)
+        let unvFetch = ntfy.Notification.fetchRequest()
+        unvFetch.predicate = NSPredicate(format: "id == %@", "m-unv")
+        let unvRow = try XCTUnwrap(try store.context.fetch(unvFetch).first)
+        let unvKey = try XCTUnwrap(AnswerKey(notification: unvRow))
+        store.ackLog.saveAnswer(AgentAck.SeenAnswer(id: "spoof-1", time: 1_800_000_011, label: "Spoof", written: false, version: "m-unv", verified: false),
+                                forKey: unvKey.id)
+
+        MessageActionRunner(notification: unvRow, openURL: { _ in }, answerLog: log, store: store).run(approve1)
+        let unvEntry = try XCTUnwrap(waitForEntry(log, unvKey))
+        XCTAssertTrue(unvEntry.ok)
+        XCTAssertEqual(requestCount, 1, "unverified plaintext re-<seq> must not block answering")
+
+        // 2. A legacy pre-fix AnswerEntry (messageId == nil) recorded BEFORE a newer question's time
+        // must NOT block answering a reused sequence_id.
+        let approve2 = Action(id: UUID().uuidString, action: "http", label: "Approve",
+                              url: "http://127.0.0.1:\(server.port)/answers",
+                              method: "POST", headers: nil, body: "reply:q-legacy:approve", clear: true)
+        let legacyKey = AnswerKey(baseUrl: "https://agents.example", topic: "ops", sequence: "q-legacy", version: nil)
+        log.record(legacyKey, AnswerEntry(kind: .tap, label: "Old Approve", text: nil,
+                                          at: Date(timeIntervalSince1970: 1_700_000_000), ok: true, messageId: nil))
+        let newInfo: [AnyHashable: Any] = [
+            "id": "m-new-2", "time": "1800000020", "event": "message", "topic": "ops",
+            "base_url": "https://agents.example", "sequence_id": "q-legacy", "tags": "agent",
+            "message": "Deploy v2?",
+            "actions": String(decoding: try JSONEncoder().encode([approve2]), as: UTF8.self),
+        ]
+        let delegate = AppDelegate()
+        delegate.answerLog = log
+        delegate.beginNotificationBackgroundTask = { _ in UIBackgroundTaskIdentifier(rawValue: 54) }
+        delegate.endNotificationBackgroundTask = { _ in }
+        let done = expectation(description: "new question with legacy nil-version entry completes")
+        delegate.handleNotificationResponse(userInfo: newInfo, actionIdentifier: approve2.id,
+                                            notificationId: UUID().uuidString) { done.fulfill() }
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(requestCount, 2, "legacy nil-version entry older than the new question must not refuse the new question's answer")
+    }
+
+    func testPublisherSuppliedSameOriginHTTPActionNeverGetsSavedServerAuthorization() throws {
+        let credentials = InMemoryCredentialStore()
+        XCTAssertTrue(credentials.setCredential(.accessToken("tk_private_account"), baseUrl: "https://token.example.com"))
+        XCTAssertTrue(credentials.setCredential(.basic(username: "alice", password: "pw"), baseUrl: "https://basic.example.com"))
+
+        let tokenButton = Action(id: UUID().uuidString, action: "http", label: "Approve",
+                                 url: "https://token.example.com/v1/account/token",
+                                 method: "POST", headers: nil, body: "{}", clear: true)
+        let tokenRequest = try XCTUnwrap(ActionExecutor.makeHTTPRequest(tokenButton, baseUrl: "https://token.example.com", credentialStore: credentials))
+        XCTAssertNil(tokenRequest.value(forHTTPHeaderField: "Authorization"),
+                     "publisher-supplied same-origin HTTP button must NEVER receive saved Bearer credentials")
+
+        let basicButton = Action(id: UUID().uuidString, action: "http", label: "Approve",
+                                 url: "https://basic.example.com/private-topic",
+                                 method: "POST", headers: nil, body: "hi", clear: true)
+        let basicRequest = try XCTUnwrap(ActionExecutor.makeHTTPRequest(basicButton, baseUrl: "https://basic.example.com", credentialStore: credentials))
+        XCTAssertNil(basicRequest.value(forHTTPHeaderField: "Authorization"),
+                     "publisher-supplied same-origin HTTP button must NEVER receive saved Basic credentials")
+    }
+
+    @MainActor
+    func testBannerReplyEncryptsOnEncryptedTopicCarriesReplyTagAndScopesSavedAuth() throws {
+        let (server, log, suite) = try answerFixture()
+        defer {
+            server.stop()
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
+        let creds = InMemoryCredentialStore()
+        let secrets = InMemoryTopicSecretStore()
+        let store = Store(inMemory: true, credentialStore: creds, topicSecrets: secrets)
+        store.saveNotificationRetention(.forever)
+
+        let baseUrl = "http://127.0.0.1:\(server.port)"
+        let e2eTopic = "e2e-banner-topic"
+        let plainTopic = "plain-banner-topic"
+        let e2eSub = store.saveSubscription(baseUrl: baseUrl, topic: e2eTopic)
+        _ = store.saveSubscription(baseUrl: baseUrl, topic: plainTopic)
+        let e2eUrl = topicUrl(baseUrl: baseUrl, topic: e2eTopic)
+        let topicKey = try XCTUnwrap(TopicEncryption.deriveKey(password: "banner-secret", topicUrl: e2eUrl))
+        XCTAssertNotNil(store.setEncryptionPassword("banner-secret", for: e2eSub))
+        XCTAssertTrue(creds.setCredential(.accessToken("tk_banner_secret"), baseUrl: baseUrl))
+
+        // 1. Subscribed E2E topic banner reply: encrypts, tags inner + outer re-<seq>, and attaches saved auth.
+        var e2eHeader = ""
+        var e2eBody = Data()
+        let e2eReceived = expectation(description: "e2e reply received")
+        server.received = { header, body in
+            e2eHeader = header
+            e2eBody = body
+            e2eReceived.fulfill()
+        }
+        let e2eDone = expectation(description: "e2e reply finished")
+        let e2eReply = reply(e2eUrl)
+        let e2eAnswer = AnswerKey(baseUrl: baseUrl, topic: e2eTopic, sequence: "req-e2e-1", version: "m-e2e-1")
+        _ = ActionExecutor.execute(e2eReply, notificationId: "n-e2e-1", baseUrl: baseUrl,
+                                   credentialStore: creds, replyText: "Approve secret plan",
+                                   answer: e2eAnswer, answerLog: log, store: store) { e2eDone.fulfill() }
+        wait(for: [e2eReceived, e2eDone], timeout: 10)
+
+        let wireText = String(decoding: e2eBody, as: UTF8.self)
+        XCTAssertNotEqual(wireText, "Approve secret plan", "E2E banner reply must never be sent in plaintext")
+        XCTAssertNotNil(TopicEncryption.parse(wireText), "E2E banner reply must be valid JWE ciphertext")
+        if TopicEncryption.parse(wireText) != nil {
+            let decrypted = try TopicEncryption.decryptPayload(wireText, key: topicKey)
+            XCTAssertEqual(decrypted.message, "Approve secret plan")
+            XCTAssertEqual(decrypted.tags, ["re-req-e2e-1"])
+        }
+        let e2eHeaderLower = e2eHeader.lowercased()
+        XCTAssertTrue(e2eHeaderLower.contains("\(TopicEncryption.encodingHeaderName.lowercased()): \(TopicEncryption.encodingHeaderValue.lowercased())"),
+                      "E2E banner reply must set X-Encoding: jwe")
+        XCTAssertTrue(e2eHeaderLower.contains("tags: re-req-e2e-1"), "E2E banner reply must carry outer Tags: re-req-e2e-1")
+        XCTAssertTrue(e2eHeaderLower.contains("authorization: bearer tk_banner_secret"),
+                      "banner reply to a subscribed server must attach saved Authorization")
+
+        // Emit exact captured wire bytes for cross-language CLI decode_answer / bound_to_question / match_answer check.
+        let fixturePayload: [String: Any] = [
+            "base_url": baseUrl,
+            "topic": e2eTopic,
+            "password": "banner-secret",
+            "request_id": "req-e2e-1",
+            "asked_at": 1_700_000_000,
+            "reply_time": 1_700_000_005,
+            "reply_text": "Approve secret plan",
+            "wire_body": wireText,
+            "wire_header_raw": e2eHeader,
+        ]
+        if let json = try? JSONSerialization.data(withJSONObject: fixturePayload, options: [.sortedKeys]) {
+            print("SWIFT_BANNER_REPLY_E2E_WIRE: " + String(decoding: json, as: UTF8.self))
+        }
+
+        // 2. Publisher-supplied same-origin HTTP button on the SAME subscribed server: MUST NOT receive saved Authorization.
+        var httpHeader = ""
+        let httpReceived = expectation(description: "http button received")
+        server.received = { header, _ in
+            httpHeader = header
+            httpReceived.fulfill()
+        }
+        let httpDone = expectation(description: "http button finished")
+        let attackerButton = Action(id: UUID().uuidString, action: "http", label: "Confirm",
+                                    url: "\(baseUrl)/v1/account/token",
+                                    method: "POST", headers: nil, body: "{}", clear: true)
+        _ = ActionExecutor.execute(attackerButton, notificationId: "n-http-1", baseUrl: baseUrl,
+                                   credentialStore: creds, answerLog: log, store: store) { httpDone.fulfill() }
+        wait(for: [httpReceived, httpDone], timeout: 10)
+        XCTAssertFalse(httpHeader.lowercased().contains("authorization:"),
+                       "publisher-supplied HTTP action on the same server must NEVER receive saved Authorization")
+
+        // 3. Plain topic banner reply on a subscribed server with Basic auth: carries Tags: re-<seq> + Basic Authorization.
+        XCTAssertTrue(creds.setCredential(.basic(username: "alice", password: "pw"), baseUrl: baseUrl))
+        var plainHeader = ""
+        var plainBody = Data()
+        let plainReceived = expectation(description: "plain reply received")
+        server.received = { header, body in
+            plainHeader = header
+            plainBody = body
+            plainReceived.fulfill()
+        }
+        let plainDone = expectation(description: "plain reply finished")
+        let plainReply = reply(topicUrl(baseUrl: baseUrl, topic: plainTopic))
+        let plainAnswer = AnswerKey(baseUrl: baseUrl, topic: plainTopic, sequence: "req-plain-2", version: "m-plain-2")
+        _ = ActionExecutor.execute(plainReply, notificationId: "n-plain-2", baseUrl: baseUrl,
+                                   credentialStore: creds, replyText: "staging",
+                                   answer: plainAnswer, answerLog: log, store: store) { plainDone.fulfill() }
+        wait(for: [plainReceived, plainDone], timeout: 10)
+        XCTAssertEqual(String(decoding: plainBody, as: UTF8.self), "staging")
+        XCTAssertTrue(plainHeader.lowercased().contains("tags: re-req-plain-2"))
+        XCTAssertTrue(plainHeader.contains("Authorization: \(ServerCredential.basic(username: "alice", password: "pw").toHeader())")
+                      || plainHeader.lowercased().contains("authorization: \(ServerCredential.basic(username: "alice", password: "pw").toHeader().lowercased())"),
+                      "plain banner reply on a subscribed server must attach saved Basic auth")
+
+        // 4. Banner reply targeting an UNSUBSCRIBED server (empty store): must NOT attach saved Authorization.
+        let unsubStore = Store(inMemory: true, credentialStore: creds, topicSecrets: InMemoryTopicSecretStore())
+        var unsubHeader = ""
+        let unsubReceived = expectation(description: "unsubscribed reply received")
+        server.received = { header, _ in
+            unsubHeader = header
+            unsubReceived.fulfill()
+        }
+        let unsubDone = expectation(description: "unsubscribed reply finished")
+        let unsubReply = reply("\(baseUrl)/unsub-topic")
+        let unsubAnswer = AnswerKey(baseUrl: baseUrl, topic: "unsub-topic", sequence: "req-unsub-3", version: "m-unsub-3")
+        _ = ActionExecutor.execute(unsubReply, notificationId: "n-unsub-3", baseUrl: baseUrl,
+                                   credentialStore: creds, replyText: "hello",
+                                   answer: unsubAnswer, answerLog: log, store: unsubStore) { unsubDone.fulfill() }
+        wait(for: [unsubReceived, unsubDone], timeout: 10)
+        XCTAssertTrue(unsubHeader.lowercased().contains("tags: re-req-unsub-3"))
+        XCTAssertFalse(unsubHeader.lowercased().contains("authorization:"),
+                       "banner reply to a server with no subscription must NOT attach saved Authorization")
+
+        // 5. E2E topic when key is locked/unavailable: must fail closed and send ZERO HTTP requests.
+        secrets.failReads = errSecInteractionNotAllowed
+        var lockedRequests = 0
+        server.received = { _, _ in lockedRequests += 1 }
+        let lockedDone = expectation(description: "locked e2e reply fails closed")
+        let lockedReply = reply(e2eUrl)
+        let lockedAnswer = AnswerKey(baseUrl: baseUrl, topic: e2eTopic, sequence: "req-locked-4", version: "m-locked-4")
+        _ = ActionExecutor.execute(lockedReply, notificationId: "n-locked-4", baseUrl: baseUrl,
+                                   credentialStore: creds, replyText: "never plaintext",
+                                   answer: lockedAnswer, answerLog: log, store: store) { lockedDone.fulfill() }
+        wait(for: [lockedDone], timeout: 5)
+        XCTAssertEqual(lockedRequests, 0, "E2E banner reply with unavailable key must fail closed and send nothing")
+    }
+}
+
+/// S-B (REVIEW-ROUND2): the publisher picks a reply-v1 destination, so a question on one server
+/// must not be able to steer the person's saved login for another server they subscribe to.
+extension BannerReplyTests {
+    @MainActor
+    func testBannerReplyToAnotherSubscribedServerCarriesNoSavedLogin() throws {
+        let (server, log, suite) = try answerFixture()
+        defer {
+            server.stop()
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        let creds = InMemoryCredentialStore()
+        let store = Store(inMemory: true, credentialStore: creds, topicSecrets: InMemoryTopicSecretStore())
+        store.saveNotificationRetention(.forever)
+
+        // The question arrives on a public server; the person also follows a private server with a saved token.
+        let publicBase = "http://localhost:\(server.port)"
+        let privateBase = "http://127.0.0.1:\(server.port)"
+        _ = store.saveSubscription(baseUrl: publicBase, topic: "public-questions")
+        _ = store.saveSubscription(baseUrl: privateBase, topic: "private-ops")
+        XCTAssertTrue(creds.setCredential(.accessToken("tk_private_only"), baseUrl: privateBase))
+
+        var header = ""
+        var body = Data()
+        let received = expectation(description: "cross-server reply received")
+        server.received = { h, b in header = h; body = b; received.fulfill() }
+        let done = expectation(description: "cross-server reply finished")
+        let steered = reply("\(privateBase)/private-ops")
+        let answer = AnswerKey(baseUrl: publicBase, topic: "public-questions", sequence: "req-x-1", version: "m-x-1")
+        _ = ActionExecutor.execute(steered, notificationId: "n-x-1", baseUrl: publicBase,
+                                   credentialStore: creds, replyText: "deploy now",
+                                   answer: answer, answerLog: log, store: store) { done.fulfill() }
+        wait(for: [received, done], timeout: 10)
+
+        XCTAssertEqual(String(decoding: body, as: UTF8.self), "deploy now")
+        XCTAssertFalse(header.lowercased().contains("authorization:"),
+                       "a reply a public question steers to another subscribed server must not carry that server's login")
+
+        // The same private server's own question still gets its login on a reply.
+        var ownHeader = ""
+        let ownReceived = expectation(description: "own-server reply received")
+        server.received = { h, _ in ownHeader = h; ownReceived.fulfill() }
+        let ownDone = expectation(description: "own-server reply finished")
+        let ownAnswer = AnswerKey(baseUrl: privateBase, topic: "private-ops", sequence: "req-x-2", version: "m-x-2")
+        _ = ActionExecutor.execute(reply("\(privateBase)/private-ops"), notificationId: "n-x-2", baseUrl: privateBase,
+                                   credentialStore: creds, replyText: "ok",
+                                   answer: ownAnswer, answerLog: log, store: store) { ownDone.fulfill() }
+        wait(for: [ownReceived, ownDone], timeout: 10)
+        XCTAssertTrue(ownHeader.lowercased().contains("authorization: bearer tk_private_only"),
+                      "a reply to the question's own server keeps its saved login")
     }
 }

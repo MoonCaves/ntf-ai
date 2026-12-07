@@ -30,13 +30,27 @@ class ApiService {
         self.credentialStore = credentialStore
     }
     
+    /// Builds the `/json?poll=1&since=...` URL using `URLComponents` so arbitrary cursor strings
+    /// are percent-encoded and can never inject query parameters or break `URL(string:)`.
+    static func pollURL(topicUrl: String, since: String?) -> URL? {
+        guard var components = URLComponents(string: "\(topicUrl)/json") else { return nil }
+        components.queryItems = [
+            URLQueryItem(name: "poll", value: "1"),
+            URLQueryItem(name: "since", value: since ?? "all")
+        ]
+        return components.url
+    }
+
     /// Polls from `request.since` using only the snapshot's values, never the managed `Subscription`,
     /// so it is safe to call and complete on any queue.
     /// - Parameter wake: in a background wake, the poll starts only with time left and is cancelled when the wake ends.
-    func poll(_ request: PollRequest, timeout: TimeInterval = 30, wake: WakeContext? = nil, completionHandler: @escaping ([Message]?, Error?) -> Void) {
-        let urlString = "\(request.topicUrl)/json?poll=1&since=\(request.since ?? "all")"
-        Log.d(tag, "Polling from \(urlString) with user \(request.user?.username ?? "anonymous")")
-        fetchJsonData(urlString: urlString, baseUrl: request.baseUrl, user: request.user, timeout: timeout, wake: wake, completionHandler: completionHandler)
+    func poll(_ request: PollRequest, timeout: TimeInterval = 30, wake: WakeContext? = nil, maxResponseBytes: Int? = nil, completionHandler: @escaping ([Message]?, Error?) -> Void) {
+        guard let url = Self.pollURL(topicUrl: request.topicUrl, since: request.since) else {
+            completionHandler(nil, URLError(.badURL))
+            return
+        }
+        Log.d(tag, "Polling from \(url.absoluteString) with user \(request.user?.username ?? "anonymous")")
+        fetchJsonData(urlString: url.absoluteString, baseUrl: request.baseUrl, user: request.user, timeout: timeout, wake: wake, maxResponseBytes: maxResponseBytes, completionHandler: completionHandler)
     }
     
     func poll(subscription: Subscription, messageId: String, user: ServerCredential?, completionHandler: @escaping (Message?, Error?) -> Void) {
@@ -46,7 +60,8 @@ class ApiService {
     /// Returns a way to cancel the read (the extension's cutoff), nil when none started.
     @discardableResult
     func poll(baseUrl: String, topic: String, messageId: String, user: ServerCredential?, timeout: TimeInterval = 30, completionHandler: @escaping (Message?, Error?) -> Void) -> (() -> Void)? {
-        guard let url = URL(string: "\(topicUrl(baseUrl: baseUrl, topic: topic))/json?poll=1&id=\(messageId)") else {
+        guard messageId.range(of: "^[-_A-Za-z0-9]{1,64}$", options: .regularExpression) != nil,
+              let url = URL(string: "\(topicUrl(baseUrl: baseUrl, topic: topic))/json?poll=1&id=\(messageId)") else {
             completionHandler(nil, URLError(.badURL))
             return nil
         }
@@ -79,18 +94,32 @@ class ApiService {
         return { session.invalidateAndCancel() }
     }
 
+    /// Splits NDJSON strictly on ASCII LF (`0x0A`, accepting `\r\n`) so Unicode line separators
+    /// (`U+2028`, `U+2029`, `U+0085`) inside RFC 8259 JSON strings never break a record mid-object.
+    static func ndjsonLines(from data: Data) -> [Data] {
+        data.split(separator: 0x0A).compactMap { raw in
+            var slice = raw
+            while let first = slice.first, first == 0x20 || first == 0x09 || first == 0x0D {
+                slice = slice.dropFirst()
+            }
+            while let last = slice.last, last == 0x20 || last == 0x09 || last == 0x0D {
+                slice = slice.dropLast()
+            }
+            return slice.isEmpty ? nil : Data(slice)
+        }
+    }
+
     /// The message a `?poll=1&id=` answer holds. A 200 with no line for that id means the server
     /// hasn't stored it yet (ntfy.sh answers this way for up to about 2 s after a publish):
     /// `PollEmptyResult`, so the caller can ask again. Anything else unreadable is a decode error.
     static func singleMessage(from data: Data, id: String) throws -> Message {
-        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let lines = ndjsonLines(from: data)
         guard !lines.isEmpty else { throw PollEmptyResult() }
         var firstError: Error?
         var sawOther = false
         for line in lines {
             do {
-                let message = try JSONDecoder().decode(Message.self, from: Data(line.utf8))
+                let message = try JSONDecoder().decode(Message.self, from: line)
                 if message.id == id && message.event == "message" { return message }
                 sawOther = true
             } catch {
@@ -213,6 +242,17 @@ class ApiService {
                 }
                 Log.e(self.tag, "Publishing message failed with HTTP status \(status.map { String($0) } ?? "<missing>")")
                 failureHandler?(.http(status))
+                return
+            }
+            struct PublishAck: Decodable {
+                let id: String
+                let topic: String
+            }
+            guard let data,
+                  let ack = try? JSONDecoder().decode(PublishAck.self, from: data),
+                  !ack.id.isEmpty, !ack.topic.isEmpty else {
+                Log.e(self.tag, "Publishing message returned a non-ntfy response body (HTTP \(httpResponse.statusCode))")
+                failureHandler?(.http(nil))
                 return
             }
             Log.d(self.tag, "Publishing message succeeded", response)
@@ -410,13 +450,13 @@ class ApiService {
         var isNtfyForbidden: Bool { http == 403 && code / 100 == 403 && !error.isEmpty }
     }
 
-    private func fetchJsonData<T: Decodable>(urlString: String, baseUrl: String, user: ServerCredential?, timeout: TimeInterval = 30, wake: WakeContext? = nil, completionHandler: @escaping ([T]?, Error?) -> ()) {
+    private func fetchJsonData<T: Decodable>(urlString: String, baseUrl: String, user: ServerCredential?, timeout: TimeInterval = 30, wake: WakeContext? = nil, maxResponseBytes: Int? = nil, completionHandler: @escaping ([T]?, Error?) -> ()) {
         guard let url = URL(string: urlString) else {
             completionHandler(nil, URLError(.badURL))
             return
         }
         let request = newRequest(url: url, baseUrl: baseUrl, user: user)
-        runOneShot(request, timeout: timeout, baseUrl: baseUrl, wake: wake) { (data, response, error) in
+        let handleResponse: (Data?, URLResponse?, Error?) -> Void = { (data, response, error) in
             if let error {
                 Log.e(self.tag, "Error fetching data", error)
                 completionHandler(nil, error)
@@ -433,27 +473,36 @@ class ApiService {
                 completionHandler(nil, URLError(.badServerResponse))
                 return
             }
-            do {
-                let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
-                var notifications: [T] = []
-                for jsonLine in lines {
-                    guard let jsonData = jsonLine.data(using: .utf8) else {
-                        throw URLError(.cannotDecodeContentData)
+            let lines = Self.ndjsonLines(from: data)
+            var notifications: [T] = []
+            for jsonLine in lines {
+                do {
+                    notifications.append(try JSONDecoder().decode(T.self, from: jsonLine))
+                } catch {
+                    if notifications.isEmpty {
+                        Log.e(self.tag, "Error fetching data", error)
+                        completionHandler(nil, error)
+                        return
                     }
-                    notifications.append(try JSONDecoder().decode(T.self, from: jsonData))
+                    // Stop at the first malformed line so the cursor advances only through earlier
+                    // valid messages and never skips past an unread message on later polls.
+                    Log.w(self.tag, "Stopping NDJSON decode before malformed line", error)
+                    break
                 }
-                completionHandler(notifications, nil)
-            } catch {
-                Log.e(self.tag, "Error fetching data", error)
-                completionHandler(nil, error)
             }
+            completionHandler(notifications, nil)
+        }
+        if let maxResponseBytes {
+            runBoundedOneShot(request, timeout: timeout, baseUrl: baseUrl, wake: wake, maxResponseBytes: maxResponseBytes, completionHandler: handleResponse)
+        } else {
+            runOneShot(request, timeout: timeout, baseUrl: baseUrl, wake: wake, completionHandler: handleResponse)
         }
     }
     
     func newRequest(url: URL, baseUrl: String, user: ServerCredential?) -> URLRequest {
-        // Every ntfy.sh alias is fetched over https://ntfy.sh (www.ntfy.sh doesn't resolve, and
-        // http would carry credentials in the clear); stored rows keep their spelling.
-        var request = URLRequest(url: NtfyShAddress.transportURL(url))
+        // Every ntfy.sh or hosted alias is routed over its canonical HTTPS origin so credentials
+        // and custom headers still match `ServerCredentials.apply`'s same-origin check.
+        var request = URLRequest(url: HostedServer.requestURL(NtfyShAddress.transportURL(url)))
         request.setValue(ApiService.userAgent, forHTTPHeaderField: "User-Agent")
         // Apply these last: an explicit custom Authorization or User-Agent is an intentional
         // override, while all other requests retain the app's defaults above.
@@ -509,6 +558,39 @@ class ApiService {
         return session
     }
 
+    @discardableResult
+    func runBoundedOneShot(
+        _ request: URLRequest,
+        timeout: TimeInterval,
+        baseUrl: String,
+        wake: WakeContext? = nil,
+        maxResponseBytes: Int,
+        completionHandler: @escaping (Data?, URLResponse?, Error?) -> Void
+    ) -> URLSession {
+        let timeout = wake.map { min(timeout, max(1, $0.remaining - 0.5)) } ?? timeout
+        let sessionConfig = URLSessionConfiguration.default
+        sessionConfig.timeoutIntervalForRequest = timeout
+        sessionConfig.timeoutIntervalForResource = timeout
+        let delegate = BoundedOneShotDelegate(
+            baseUrl: baseUrl,
+            credentialStore: credentialStore,
+            maxBytes: maxResponseBytes,
+            completion: completionHandler
+        )
+        let activeSession = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
+        let task = activeSession.dataTask(with: request)
+        if let wake {
+            if !wake.start(task, minimum: 1) {
+                Log.d(tag, "Background wake ended; request not started")
+                task.cancel()
+            }
+        } else {
+            task.resume()
+        }
+        activeSession.finishTasksAndInvalidate()
+        return activeSession
+    }
+
     /// URLSession streams the raw file from disk, including when the extension has little memory.
     private func runPublish(_ request: URLRequest, file: URL?, baseUrl: String, session: URLSession?,
                             completionHandler: @escaping (Data?, URLResponse?, Error?) -> Void) {
@@ -528,6 +610,73 @@ class ApiService {
         sessionConfig.timeoutIntervalForResource = timeout
         let redirectDelegate = ServerCredentialRedirectDelegate(baseUrl: baseUrl, credentialStore: credentialStore)
         return URLSession(configuration: sessionConfig, delegate: redirectDelegate, delegateQueue: nil)
+    }
+}
+
+/// Streams a one-shot response up to `maxBytes` while preserving cross-origin redirect sanitization,
+/// cancelling before buffering oversized payloads into the NSE's tight Jetsam memory budget.
+private final class BoundedOneShotDelegate: NSObject, URLSessionDataDelegate {
+    private let redirectDelegate: ServerCredentialRedirectDelegate
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var response: URLResponse?
+    private var data = Data()
+    private var exceeded = false
+    private var completion: ((Data?, URLResponse?, Error?) -> Void)?
+
+    init(baseUrl: String, credentialStore: CredentialStoring, maxBytes: Int,
+         completion: @escaping (Data?, URLResponse?, Error?) -> Void) {
+        self.redirectDelegate = ServerCredentialRedirectDelegate(baseUrl: baseUrl, credentialStore: credentialStore)
+        self.maxBytes = maxBytes
+        self.completion = completion
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        redirectDelegate.urlSession(session, task: task, willPerformHTTPRedirection: response,
+                                    newRequest: request, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        self.response = response
+        if response.expectedContentLength > Int64(maxBytes) {
+            exceeded = true
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        lock.lock()
+        if exceeded { lock.unlock(); return }
+        if data.count + chunk.count > maxBytes {
+            exceeded = true
+            data.removeAll(keepingCapacity: false)
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let finish = completion
+        completion = nil
+        let res = response
+        let body = exceeded ? nil : data
+        let err: Error? = exceeded ? URLError(.dataLengthExceedsMaximum) : error
+        lock.unlock()
+        finish?(err == nil ? body : nil, res, err)
     }
 }
 
@@ -659,8 +808,16 @@ final class ClearPacer {
     private func pump() {
         lock.lock()
         let now = now()
-        let paused = pending.filter { !cooldown.claim(server: $0.server, manual: cooldown.hasNonTimeRefusal(server: $0.server, kind: .clear), kind: .clear, consumingProbe: false) }
-        pending.removeAll { !cooldown.claim(server: $0.server, manual: cooldown.hasNonTimeRefusal(server: $0.server, kind: .clear), kind: .clear, consumingProbe: false) }
+        var paused: [Item] = []
+        var ready: [Item] = []
+        for item in pending {
+            if cooldown.claim(server: item.server, manual: cooldown.hasNonTimeRefusal(server: item.server, kind: .clear), kind: .clear, consumingProbe: false) {
+                ready.append(item)
+            } else {
+                paused.append(item)
+            }
+        }
+        pending = ready
         guard !busy, !pending.isEmpty else { lock.unlock(); paused.forEach { $0.done(false) }; return }
         busy = true
         let wait = lastStart.addingTimeInterval(Self.spacing).timeIntervalSince(now)

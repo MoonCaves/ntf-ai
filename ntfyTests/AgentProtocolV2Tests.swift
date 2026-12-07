@@ -297,6 +297,25 @@ final class AgentProtocolV2Tests: XCTestCase {
         XCTAssertNotNil(AskSchema.validated(.form(picked), input: .form(fields)))
     }
 
+    func testAskDatesInitialDatetimeWithNonZeroSecondMinProducesValidWireBody() throws {
+        let utc = TimeZone(identifier: "UTC")!
+        let json = #"{"v":2,"kind":"date","mode":"datetime","min":"2026-12-06T14:30:45Z"}"#
+        let schema = try XCTUnwrap(AskSchema.decode(json: Data(json.utf8)))
+        guard case .date(let spec) = schema.input else { return XCTFail("expected date schema") }
+
+        let beforeMin = try XCTUnwrap(AskDates.parse("2026-12-06T14:00:00Z", mode: .datetime))
+        let pickedBefore = AskDates.initial(spec, now: beforeMin, timeZone: utc)
+        let wireBefore = AskDates.wire(pickedBefore, mode: .datetime, timeZone: utc)
+        XCTAssertNotNil(schema.body(for: .date(wireBefore)),
+                        "initial picker date when now < min must produce a valid wire body (got \(wireBefore))")
+
+        let sameMinuteAfterMin = try XCTUnwrap(AskDates.parse("2026-12-06T14:30:50Z", mode: .datetime))
+        let pickedSame = AskDates.initial(spec, now: sameMinuteAfterMin, timeZone: utc)
+        let wireSame = AskDates.wire(pickedSame, mode: .datetime, timeZone: utc)
+        XCTAssertNotNil(schema.body(for: .date(wireSame)),
+                        "initial picker date in min's own minute must produce a valid wire body (got \(wireSame))")
+    }
+
     /// MINOR 4: a range that allows negatives gets a keyboard with a minus key.
     func testNegativeRangesGetAMinusKey() {
         XCTAssertEqual(AskNumbers.keyboard(for: .init(min: 0, max: 10, step: 1, unit: nil)), .decimalPad)
@@ -814,5 +833,593 @@ final class ApprovalExpiryTests: XCTestCase {
         plain["tags"] = "exp-1795100300"
         XCTAssertFalse(AgentDeadline.isExpiredQuestion(plain, now: Date(timeIntervalSince1970: 1_795_200_000)),
                        "not an agent's question: left alone")
+    }
+}
+
+final class AckLogPersistenceTests: XCTestCase {
+    func testAckLogWritesAreTransactionalOnCoreDataSaveFailure() throws {
+        let suite = "ack-tx-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        let store = Store(inMemory: true, credentialStore: InMemoryCredentialStore())
+        store.saveNotificationRetention(.forever)
+        store.ackLog = AckLog(defaults: defaults)
+        store.notificationRemover = { _ in }
+        let sub = store.saveSubscription(baseUrl: "https://agents.example", topic: "ops")
+        let approve = Action(id: "a1", action: "http", label: "Approve", url: "https://agents.example/answers",
+                             method: "POST", headers: nil, body: "reply:q1:approve", clear: true)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "q1v1", time: 1_800_000_000, event: "message", topic: "ops", message: "Deploy?",
+                    tags: ["agent"], actions: [approve], sequenceID: "q1")
+        ], withSubscription: sub)
+
+        // Inject an unsaved invalid Notification row so context.save() throws.
+        let invalid = ntfy.Notification(context: store.context)
+        invalid.id = "invalid-row"
+        invalid.priority = 99
+
+        let poll = try XCTUnwrap(store.pollRequest(for: sub))
+        let ack = Message(id: "ack-1", time: 1_800_000_005, event: "message", topic: "ops",
+                          message: "✓ Got: Approve", tags: ["agent", "ack"], sequenceID: "q1")
+        XCTAssertNil(store.save(notificationsFromMessages: [ack], polledWith: poll),
+                     "save must return nil when context.save() throws")
+
+        let key = AckLog.key(baseUrl: "https://agents.example", topic: "ops", sequence: "q1")
+        XCTAssertNil(store.ackLog.record(forKey: key, version: "q1v1"),
+                     "AckLog must not record an ack when Core Data save rolled back")
+    }
+
+    func testAckLogConcurrentCrossInstanceWritesDoNotClobber() throws {
+        let suite = "ack-rmw-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        let writerA = AckLog(defaults: defaults)
+        let writerB = AckLog(defaults: defaults)
+        let group = DispatchGroup()
+        let count = 30
+        for i in 0..<count {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                writerA.save(AgentAck.Record(id: "a-\(i)", time: Int64(1_800_000_000 + i), version: "v1"),
+                             forKey: "https://agents.example|ops|seq-a-\(i)")
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                writerB.save(AgentAck.Record(id: "b-\(i)", time: Int64(1_800_000_000 + i), version: "v1"),
+                             forKey: "https://agents.example|ops|seq-b-\(i)")
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 15), .success)
+
+        let reader = AckLog(defaults: defaults)
+        var missing = 0
+        for i in 0..<count {
+            if reader.record(forKey: "https://agents.example|ops|seq-a-\(i)", version: "v1") == nil { missing += 1 }
+            if reader.record(forKey: "https://agents.example|ops|seq-b-\(i)", version: "v1") == nil { missing += 1 }
+        }
+        XCTAssertEqual(missing, 0, "concurrent cross-instance AckLog writes must not clobber each other")
+    }
+
+    func testAckLogFileBackedCachesReadsAndInvalidatesOnCrossInstanceWrite() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ack-cache-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suite = "ack-legacy-\(UUID().uuidString)"
+        let legacy = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        // Seed legacy UserDefaults entry to verify one-time migration clears legacy keys.
+        let legacyRec = ["https://agents.example|ops|legacy": AgentAck.Record(id: "leg-1", time: 1_700_000_000, version: "v0")]
+        legacy.set(try JSONEncoder().encode(legacyRec), forKey: AckLog.defaultsKey)
+
+        let writer = AckLog(directory: dir, legacyDefaults: legacy)
+        for i in 0..<200 {
+            writer.save(AgentAck.Record(id: "seed-\(i)", time: Int64(1_800_000_000 + i), version: "v1"),
+                        forKey: "https://agents.example|ops|seed-\(i)")
+        }
+        XCTAssertNil(legacy.data(forKey: AckLog.defaultsKey), "legacy UserDefaults key must be cleared once migrated")
+
+        let reader = AckLog(directory: dir)
+        XCTAssertNotNil(reader.record(forKey: "https://agents.example|ops|legacy", version: "v0"))
+        let decodesAfterFirstRead = reader.cacheDecodeCountForTesting
+        XCTAssertEqual(decodesAfterFirstRead, 1, "first lookup decodes from disk once")
+
+        // 150 repeated lookups (simulating 50 Waiting rows x 3 lookups/row) must hit the stat-keyed cache.
+        for i in 0..<50 {
+            _ = reader.record(forKey: "https://agents.example|ops|seed-\(i)", version: "v1")
+            _ = reader.answer(forKey: "https://agents.example|ops|seed-\(i)", version: "v1")
+            _ = reader.dismissal(forKey: "https://agents.example|ops|seed-\(i)", version: "v1")
+        }
+        XCTAssertEqual(reader.cacheDecodeCountForTesting, 1,
+                       "repeated lookups on an unchanged file must not re-read or JSON-decode from disk (S4)")
+
+        // Another instance (simulating the NSE) writes a new ack: reader must detect the new inode/stamp immediately.
+        writer.save(AgentAck.Record(id: "fresh-nse", time: 1_900_000_000, version: "v2"),
+                    forKey: "https://agents.example|ops|fresh")
+        XCTAssertEqual(reader.record(forKey: "https://agents.example|ops|fresh", version: "v2")?.id, "fresh-nse",
+                       "cross-instance atomic write must invalidate cached state immediately")
+        XCTAssertEqual(reader.cacheDecodeCountForTesting, 2)
+    }
+}
+
+final class ReminderLogPersistenceTests: XCTestCase {
+    func testReminderLogResetsWhenNewQuestionReusesSequenceID() throws {
+        let suite = "rem-reuse-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = Store(inMemory: true, credentialStore: InMemoryCredentialStore())
+        store.saveNotificationRetention(.forever)
+        store.ackLog = AckLog(defaults: defaults)
+        store.reminderLog = ReminderLog(defaults: defaults)
+        store.reminderDefaults = defaults
+        store.reminderClock = { now }
+        store.notificationRemover = { _ in }
+
+        let sub = store.saveSubscription(baseUrl: "https://agents.example", topic: "ops")
+        let approve = Action(id: "a1", action: "http", label: "Approve", url: "https://agents.example/answers",
+                             method: "POST", headers: nil, body: "reply:deploy:approve", clear: true)
+        let key = AckLog.key(baseUrl: "https://agents.example", topic: "ops", sequence: "deploy")
+
+        // Question v1 exhausts all 3 reminder alerts (AgentReminder.maxAlerts == 3, spaced past minInterval).
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "v1", time: 1_800_000_000, event: "message", topic: "ops", message: "Deploy v1?",
+                    tags: ["agent"], actions: [approve], sequenceID: "deploy")
+        ], withSubscription: sub)
+        now = Date(timeIntervalSince1970: 1_800_000_600)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "v1-r1", time: 1_800_000_600, event: "message", topic: "ops", message: "Deploy v1?",
+                    tags: ["agent", "rem-1"], actions: [approve], sequenceID: "deploy")
+        ], withSubscription: sub)
+        now = Date(timeIntervalSince1970: 1_800_001_200)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "v1-r2", time: 1_800_001_200, event: "message", topic: "ops", message: "Deploy v1?",
+                    tags: ["agent", "rem-2"], actions: [approve], sequenceID: "deploy")
+        ], withSubscription: sub)
+        now = Date(timeIntervalSince1970: 1_800_001_800)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "v1-r3", time: 1_800_001_800, event: "message", topic: "ops", message: "Deploy v1?",
+                    tags: ["agent", "rem-3"], actions: [approve], sequenceID: "deploy")
+        ], withSubscription: sub)
+        XCTAssertEqual(store.reminderLog.record(forKey: key)?.alerts.count, AgentReminder.maxAlerts)
+
+        // New non-reminder question v2 reuses sequence_id "deploy": reminder budget must reset.
+        now = Date(timeIntervalSince1970: 1_800_002_400)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "v2", time: 1_800_002_400, event: "message", topic: "ops", message: "Deploy v2?",
+                    tags: ["agent"], actions: [approve], sequenceID: "deploy")
+        ], withSubscription: sub)
+
+        now = Date(timeIntervalSince1970: 1_800_003_000)
+        let presented = store.save(notificationsFromMessages: [
+            Message(id: "v2-r1", time: 1_800_003_000, event: "message", topic: "ops", message: "Deploy v2?",
+                    tags: ["agent", "rem-1"], actions: [approve], sequenceID: "deploy")
+        ], withSubscription: sub)
+        XCTAssertTrue(store.reminderLog.isAlerting(id: "v2-r1", key: key),
+                      "reminder on new question reusing sequence_id must alert")
+        XCTAssertEqual(presented.first?.isUpdate, false,
+                       "reset reminder must present as an alerting notification, not a silent update")
+    }
+
+    func testReminderLogWritesAreTransactionalOnCoreDataSaveFailure() throws {
+        let suite = "rem-tx-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = Store(inMemory: true, credentialStore: InMemoryCredentialStore())
+        store.saveNotificationRetention(.forever)
+        store.ackLog = AckLog(defaults: defaults)
+        store.reminderLog = ReminderLog(defaults: defaults)
+        store.reminderDefaults = defaults
+        store.reminderClock = { now }
+        store.notificationRemover = { _ in }
+
+        let sub = store.saveSubscription(baseUrl: "https://agents.example", topic: "ops")
+        let approve = Action(id: "a1", action: "http", label: "Approve", url: "https://agents.example/answers",
+                             method: "POST", headers: nil, body: "reply:q1:approve", clear: true)
+        _ = store.save(notificationsFromMessages: [
+            Message(id: "q1", time: 1_800_000_000, event: "message", topic: "ops", message: "Deploy?",
+                    tags: ["agent"], actions: [approve], sequenceID: "q1")
+        ], withSubscription: sub)
+
+        let invalid = ntfy.Notification(context: store.context)
+        invalid.id = "invalid-rem-row"
+        invalid.priority = 99
+
+        now = Date(timeIntervalSince1970: 1_800_000_600)
+        let poll = try XCTUnwrap(store.pollRequest(for: sub))
+        let rem = Message(id: "q1-rem1", time: 1_800_000_600, event: "message", topic: "ops", message: "Deploy?",
+                          tags: ["agent", "rem-1"], actions: [approve], sequenceID: "q1")
+        XCTAssertNil(store.save(notificationsFromMessages: [rem], polledWith: poll))
+
+        let key = AckLog.key(baseUrl: "https://agents.example", topic: "ops", sequence: "q1")
+        XCTAssertFalse(store.reminderLog.isAlerting(id: "q1-rem1", key: key),
+                       "ReminderLog must not record an alert when Core Data save rolled back")
+    }
+
+    func testReminderLogConcurrentCrossInstanceWritesDoNotClobber() throws {
+        let suite = "rem-rmw-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        let writerA = ReminderLog(defaults: defaults)
+        let writerB = ReminderLog(defaults: defaults)
+        let group = DispatchGroup()
+        let count = 30
+        for i in 0..<count {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                writerA.recordAlert(id: "a-\(i)", key: "https://agents.example|ops|seq-a-\(i)",
+                                    at: Date(timeIntervalSince1970: TimeInterval(1_800_000_000 + i)))
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                writerB.recordAlert(id: "b-\(i)", key: "https://agents.example|ops|seq-b-\(i)",
+                                    at: Date(timeIntervalSince1970: TimeInterval(1_800_000_000 + i)))
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 15), .success)
+
+        let reader = ReminderLog(defaults: defaults)
+        var missing = 0
+        for i in 0..<count {
+            if !reader.isAlerting(id: "a-\(i)", key: "https://agents.example|ops|seq-a-\(i)") { missing += 1 }
+            if !reader.isAlerting(id: "b-\(i)", key: "https://agents.example|ops|seq-b-\(i)") { missing += 1 }
+        }
+        XCTAssertEqual(missing, 0, "concurrent cross-instance ReminderLog writes must not clobber each other")
+    }
+
+    func testReminderLogFileBackedCachesReadsAndInvalidatesOnCrossInstanceWrite() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rem-cache-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suite = "rem-legacy-\(UUID().uuidString)"
+        let legacy = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        let legacyRec = ["https://agents.example|ops|leg": ReminderLog.Record(alerts: [Date(timeIntervalSince1970: 1_700_000_000)], ids: ["leg-1"])]
+        legacy.set(try JSONEncoder().encode(legacyRec), forKey: ReminderLog.defaultsKey)
+
+        let writer = ReminderLog(directory: dir, legacyDefaults: legacy)
+        for i in 0..<100 {
+            writer.recordAlert(id: "s-\(i)", key: "https://agents.example|ops|s-\(i)", at: Date(timeIntervalSince1970: TimeInterval(1_800_000_000 + i)))
+        }
+        XCTAssertNil(legacy.data(forKey: ReminderLog.defaultsKey), "legacy UserDefaults key must be cleared once migrated")
+
+        let reader = ReminderLog(directory: dir)
+        XCTAssertTrue(reader.isAlerting(id: "leg-1", key: "https://agents.example|ops|leg"))
+        XCTAssertEqual(reader.cacheDecodeCountForTesting, 1)
+
+        for i in 0..<50 {
+            _ = reader.isAlerting(id: "s-\(i)", key: "https://agents.example|ops|s-\(i)")
+        }
+        XCTAssertEqual(reader.cacheDecodeCountForTesting, 1, "repeated ReminderLog lookups must hit stat-keyed cache (S4)")
+
+        writer.recordAlert(id: "fresh-r", key: "https://agents.example|ops|fresh", at: Date(timeIntervalSince1970: 1_900_000_000))
+        XCTAssertTrue(reader.isAlerting(id: "fresh-r", key: "https://agents.example|ops|fresh"))
+        XCTAssertEqual(reader.cacheDecodeCountForTesting, 2)
+    }
+}
+
+final class NotificationResponseRelayPersistenceTests: XCTestCase {
+    func testNotificationResponseRelayConcurrentCrossInstanceEnqueueDoesNotClobber() throws {
+        let suite = "relay-rmw-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        let relayA = NotificationResponseRelay(defaults: defaults)
+        let relayB = NotificationResponseRelay(defaults: defaults)
+        let now = Date()
+        let group = DispatchGroup()
+        for i in 0..<10 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                relayA.enqueue(RelayedNotificationResponse(notificationId: "a-\(i)", actionIdentifier: "approve",
+                                                           userInfo: ["id": "a-\(i)"], receivedAt: now))
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                relayB.enqueue(RelayedNotificationResponse(notificationId: "b-\(i)", actionIdentifier: "approve",
+                                                           userInfo: ["id": "b-\(i)"], receivedAt: now))
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 15), .success)
+
+        let drained = NotificationResponseRelay(defaults: defaults).drain(now: now)
+        XCTAssertEqual(drained.count, 20, "concurrent cross-instance relay enqueues must not clobber each other")
+    }
+
+    func testMacRelayEnqueuedByExtensionSharedIsDrainedByAppDelegateFactory() throws {
+        // 1. Live AppDelegate factory <-> NotificationResponseRelay.shared (exact Mac NSE -> App path, B1).
+        _ = NotificationResponseRelay.shared.drain()
+        defer { _ = NotificationResponseRelay.shared.drain() }
+
+        let now = Date()
+        let tap = RelayedNotificationResponse(notificationId: "mac-banner-1", actionIdentifier: "approve",
+                                              userInfo: ["id": "m-mac-1", "topic": "ops"], receivedAt: now,
+                                              userText: "Ship it")
+        NotificationResponseRelay.shared.enqueue(tap)
+        let drainedLive = AppDelegate.makeResponseRelay().drain(now: now)
+        XCTAssertEqual(drainedLive, [tap], "AppDelegate's relay must drain taps enqueued by NotificationResponseRelay.shared")
+
+        // 2. Isolated directory-backed extension <-> AppDelegate pair (separate instances on same file).
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("relay-b1-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let extensionRelay = NotificationResponseRelay(directory: dir)
+        let appRelay = AppDelegate.makeResponseRelay(directory: dir)
+        extensionRelay.enqueue(tap)
+        XCTAssertEqual(appRelay.drain(now: now), [tap], "AppDelegate relay must read the shared file written by the extension")
+        XCTAssertTrue(appRelay.drain(now: now).isEmpty)
+    }
+
+    func testLegacyMigrationClearsUserDefaultsAndDoesNotReplayAfterDrain() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("relay-s3-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suite = "relay-legacy-\(UUID().uuidString)"
+        let legacy = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let item1 = RelayedNotificationResponse(notificationId: "leg-1", actionIdentifier: "approve",
+                                                userInfo: ["id": "m1"], receivedAt: now)
+        let item2 = RelayedNotificationResponse(notificationId: "leg-2", actionIdentifier: "deny",
+                                                userInfo: ["id": "m2"], receivedAt: now)
+        legacy.set(try JSONEncoder().encode([item1, item2]), forKey: NotificationResponseRelay.defaultsKey)
+
+        let relay = NotificationResponseRelay(directory: dir, legacyDefaults: legacy)
+        let first = relay.drain(now: now)
+        XCTAssertEqual(first, [item1, item2], "first drain must migrate and return both legacy items")
+        XCTAssertNil(legacy.data(forKey: NotificationResponseRelay.defaultsKey),
+                     "legacy UserDefaults key must be cleared inside the migration lock (S3)")
+
+        let second = relay.drain(now: now)
+        XCTAssertTrue(second.isEmpty, "second drain must NOT replay legacy items (S3)")
+
+        // Enqueue a fresh item and drain: only the new item must appear, never the old legacy items.
+        let fresh = RelayedNotificationResponse(notificationId: "new-3", actionIdentifier: "approve",
+                                                userInfo: ["id": "m3"], receivedAt: now)
+        relay.enqueue(fresh)
+        XCTAssertEqual(relay.drain(now: now), [fresh])
+        XCTAssertTrue(NotificationResponseRelay(directory: dir, legacyDefaults: legacy).drain(now: now).isEmpty)
+    }
+}
+
+/// REVIEW-ROUND2 S-A and S-C: the ack and reminder logs a poll's save writes after its Core Data
+/// commit. One locked write per batch, and a write that fails can't leave a question waiting.
+final class DeferredLogWriteTests: XCTestCase {
+    private let base = "https://agents.example"
+    private let approve = Action(id: "a1", action: "http", label: "Approve", url: "https://agents.example/answers",
+                                 method: "POST", headers: nil, body: "reply:deploy:approve", clear: true)
+    private var dir: URL!
+    private var suite: String!
+    private var defaults: UserDefaults!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("deferred-logs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        suite = "deferred-logs-\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: dir)
+        UserDefaults().removePersistentDomain(forName: suite)
+    }
+
+    private func makeStore(now: @escaping () -> Date) -> Store {
+        let store = Store(inMemory: true, credentialStore: InMemoryCredentialStore())
+        store.saveNotificationRetention(.forever)
+        store.ackLog = AckLog(directory: dir, legacyDefaults: defaults)
+        store.reminderLog = ReminderLog(directory: dir, legacyDefaults: defaults)
+        store.reminderDefaults = defaults
+        store.reminderClock = now
+        store.notificationRemover = { _ in }
+        return store
+    }
+
+    private func question(_ id: String, _ sequence: String, time: Int64, tags: [String] = ["agent"]) -> Message {
+        Message(id: id, time: time, event: "message", topic: "ops", message: "Deploy \(sequence)?",
+                tags: tags, actions: [approve], sequenceID: sequence)
+    }
+
+    private func ack(_ id: String, _ sequence: String, time: Int64) -> Message {
+        Message(id: id, time: time, event: "message", topic: "ops", message: "\u{2713} Got: Approve",
+                tags: ["ack"], sequenceID: sequence)
+    }
+
+    /// S-A: a batch carrying three acks and two reminders reads and writes each shared file once.
+    func testAPollBatchWritesEachSharedLogOnce() throws {
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = makeStore { now }
+        let sub = store.saveSubscription(baseUrl: base, topic: "ops")
+        _ = store.save(notificationsFromMessages: [
+            question("q1", "s1", time: 1_800_000_000), question("q2", "s2", time: 1_800_000_000),
+            question("q3", "s3", time: 1_800_000_000), question("q4", "s4", time: 1_800_000_000),
+            question("q5", "s5", time: 1_800_000_000),
+        ], withSubscription: sub)
+        // Both files exist (as on any phone that has seen an ack), and both caches are warm, so only
+        // the batch's own writes read them.
+        store.ackLog.save(AgentAck.Record(id: "seed", time: 1_700_000_000, version: "v0"), forKey: "seed")
+        store.reminderLog.recordAlert(id: "seed", key: "seed", at: now)
+        _ = store.ackLog.record(forKey: "warm", version: nil)
+        _ = store.reminderLog.record(forKey: "warm")
+        let ackDecodes = store.ackLog.cacheDecodeCountForTesting
+        let reminderDecodes = store.reminderLog.cacheDecodeCountForTesting
+
+        now = Date(timeIntervalSince1970: 1_800_000_600)
+        _ = store.save(notificationsFromMessages: [
+            ack("a1", "s1", time: 1_800_000_600), ack("a2", "s2", time: 1_800_000_600), ack("a3", "s3", time: 1_800_000_600),
+            question("q4-r1", "s4", time: 1_800_000_600, tags: ["agent", "rem-1"]),
+            question("q5-r1", "s5", time: 1_800_000_600, tags: ["agent", "rem-1"]),
+        ], withSubscription: sub)
+
+        for sequence in ["s1", "s2", "s3"] {
+            XCTAssertNotNil(store.ackLog.record(forKey: AckLog.key(baseUrl: base, topic: "ops", sequence: sequence), version: "q" + sequence.dropFirst()))
+        }
+        XCTAssertTrue(store.reminderLog.isAlerting(id: "q4-r1", key: AckLog.key(baseUrl: base, topic: "ops", sequence: "s4")))
+        XCTAssertTrue(store.reminderLog.isAlerting(id: "q5-r1", key: AckLog.key(baseUrl: base, topic: "ops", sequence: "s5")))
+        XCTAssertEqual(store.ackLog.cacheDecodeCountForTesting - ackDecodes, 1,
+                       "three acks in one poll must cost one locked read-modify-write of the ack log, not three")
+        XCTAssertEqual(store.reminderLog.cacheDecodeCountForTesting - reminderDecodes, 1,
+                       "two reminders in one poll must cost one locked read-modify-write of the reminder log, not two")
+    }
+
+    /// S-C: the ack log can't be written after the save committed (lock timeout, unreadable file).
+    /// The question must still leave Waiting, and the ack must reach the file once it can be written.
+    func testAnAckWhoseLogWriteFailsStillTakesTheQuestionOutOfWaiting() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = makeStore { now }
+        let answers = AnswerLog(defaults: defaults)
+        let sub = store.saveSubscription(baseUrl: base, topic: "ops")
+        _ = store.save(notificationsFromMessages: [question("q1", "deploy", time: 1_800_000_000)], withSubscription: sub)
+        XCTAssertEqual(store.waitingNotifications(log: answers, now: now).map(\.id), ["q1"])
+
+        // The shared file is damaged, so the write after the committed save fails.
+        let file = dir.appendingPathComponent(AckLog.fileName)
+        try Data("not json".utf8).write(to: file)
+        _ = store.save(notificationsFromMessages: [ack("a1", "deploy", time: 1_800_000_060)], withSubscription: sub)
+
+        XCTAssertEqual(store.waitingNotifications(log: answers, now: now).map(\.id), [],
+                       "an acked question must leave Waiting even when the ack log write fails")
+        XCTAssertEqual(AckLog(directory: dir, legacyDefaults: defaults)
+                        .record(forKey: AckLog.key(baseUrl: base, topic: "ops", sequence: "deploy"), version: "q1")?.id, "a1",
+                       "another process (the extension, a relaunch) must see the kept ack too")
+
+        // Once the file can be written again, the next write carries the kept ack into it.
+        try FileManager.default.removeItem(at: file)
+        _ = store.save(notificationsFromMessages: [question("q2", "other", time: 1_800_000_120),
+                                                    ack("a2", "other", time: 1_800_000_121)], withSubscription: sub)
+        let onDisk = try JSONDecoder().decode(AckLog.State.self, from: Data(contentsOf: file))
+        XCTAssertEqual(onDisk.records[AckLog.key(baseUrl: base, topic: "ops", sequence: "deploy")]?.id, "a1",
+                       "the kept ack must be written into the shared file by the next successful write")
+    }
+}
+
+/// Defaults that run `beforeSet` just before the next write lands: another process writing the
+/// same suite between this one's read and its write.
+final class InterleavingDefaults: UserDefaults {
+    var beforeSet: ((String) -> Void)?
+    override func set(_ value: Any?, forKey defaultName: String) {
+        if let hook = beforeSet { beforeSet = nil; hook(defaultName) }
+        super.set(value, forKey: defaultName)
+    }
+}
+
+/// REVIEW-R3-E1 B-2, B-3: the ack log's retry list, across question versions and processes.
+extension DeferredLogWriteTests {
+    private func ackKey(_ sequence: String) -> String { AckLog.key(baseUrl: base, topic: "ops", sequence: sequence) }
+
+    /// Holds the ack log's file lock as the other process would, so writes here time out.
+    private func holdAckLogLock() throws -> Int32 {
+        let fd = open(dir.appendingPathComponent(AckLog.fileName + ".lock").path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+        return fd
+    }
+
+    private func release(_ fd: Int32) { flock(fd, LOCK_UN); close(fd) }
+
+    private func onDisk() throws -> AckLog.State {
+        try JSONDecoder().decode(AckLog.State.self, from: Data(contentsOf: dir.appendingPathComponent(AckLog.fileName)))
+    }
+
+    /// B-2. Red before: the kept ack for q1 replaced q2's ack on the same sequence, on read and then
+    /// on disk, so the acked q2 went back to Waiting for good.
+    func testAKeptAckForAnOlderQuestionNeverReplacesANewerQuestionsAck() throws {
+        let log = AckLog(directory: dir, legacyDefaults: defaults)
+        let key = ackKey("deploy")
+        // q2 reuses the sequence and its ack is in the file.
+        XCTAssertEqual(log.apply(records: [(key, AgentAck.Record(id: "a2", time: 2010, version: "q2"))]), true)
+        // q1's older ack (and an answer and dismissal for it) couldn't be written: kept to retry.
+        let held = try holdAckLogLock()
+        XCTAssertNil(log.apply(records: [(key, AgentAck.Record(id: "a1", time: 1010, version: "q1"))],
+                               answers: [(key, AgentAck.SeenAnswer(id: "n1", time: 1005, label: "Approve", written: false, version: "q1"))],
+                               dismissals: [(key, AgentAck.SeenDismissal(id: "d1", time: 1006, version: "q1"))]))
+        release(held)
+        XCTAssertEqual(log.apply(answers: [(key, AgentAck.SeenAnswer(id: "n2", time: 2005, label: "Deny", written: false, version: "q2"))],
+                                 dismissals: [(key, AgentAck.SeenDismissal(id: "d2", time: 2006, version: "q2"))]), true)
+
+        XCTAssertEqual(log.record(forKey: key, version: "q2")?.id, "a2", "q2 stays acked")
+        XCTAssertEqual(log.answer(forKey: key, version: "q2")?.id, "n2")
+        XCTAssertEqual(log.dismissal(forKey: key, version: "q2")?.id, "d2")
+        let stored = try onDisk()
+        XCTAssertEqual(stored.records[key]?.id, "a2", "the next write doesn't put the stale ack on disk")
+        XCTAssertEqual(stored.answers[key]?.id, "n2")
+        XCTAssertEqual(stored.dismissals[key]?.id, "d2")
+        // The rule still lets a newer question's entry replace an older one's.
+        XCTAssertEqual(log.apply(records: [(key, AgentAck.Record(id: "a3", time: 3010, version: "q3"))]), true)
+        XCTAssertEqual(log.record(forKey: key, version: "q3")?.id, "a3")
+    }
+
+    /// R3b-4. Red before: an entry in another process's kept list older than the full file was put
+    /// in and dropped again on every write, which reported a change, rewrote the file and posted.
+    func testAnOldKeptAckPastTheLimitDoesNotRewriteTheFullLog() throws {
+        let shared = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let app = AckLog(directory: dir, legacyDefaults: shared, retryOwner: "app")
+        let nse = AckLog(directory: dir, legacyDefaults: shared, retryOwner: "ntfyNSE")
+        let full = (0..<AckLog.limit).map { (ackKey("q\($0)"), AgentAck.Record(id: "a\($0)", time: 2000 + Int64($0), version: "v")) }
+        XCTAssertEqual(app.apply(records: full), true)
+        let held = try holdAckLogLock()
+        XCTAssertNil(nse.apply(records: [(ackKey("old"), AgentAck.Record(id: "old", time: 1000, version: "v"))]))
+        release(held)
+        let file = dir.appendingPathComponent(AckLog.fileName)
+        let before = try Data(contentsOf: file)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1)) // the seeding's own posts
+        // This log's own redraw count. `AckLog.didChange` is posted with no object by every
+        // AckLog in the process, so counting those picked up other tests' late writes (CI, #120).
+        let revision = app.revision
+
+        XCTAssertEqual(app.apply(records: [full[7]]), false, "nothing changed")
+        XCTAssertEqual(try Data(contentsOf: file), before, "the file isn't rewritten")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1)) // `changed()` posts on main
+        XCTAssertEqual(app.revision, revision, "nothing redraws")
+        XCTAssertNil(app.record(forKey: ackKey("old"), version: "v"), "older than everything kept")
+        // A newer entry still takes the oldest one's place.
+        XCTAssertEqual(app.apply(records: [(ackKey("new"), AgentAck.Record(id: "new", time: 9000, version: "v"))]), true)
+        XCTAssertNil(app.record(forKey: ackKey("q0"), version: "v"))
+        XCTAssertEqual(try onDisk().records.count, AckLog.limit)
+    }
+
+    /// B-3. Red before: both processes kept their acks in one defaults key, so the extension's kept
+    /// ack, written between the app's read and write of that key, was overwritten and lost.
+    func testTheAppAndTheExtensionKeepingAcksAtOnceLoseNeither() throws {
+        let shared = try XCTUnwrap(InterleavingDefaults(suiteName: suite))
+        let app = AckLog(directory: dir, legacyDefaults: shared, retryOwner: "app")
+        let nse = AckLog(directory: dir, legacyDefaults: shared, retryOwner: "ntfyNSE")
+        let held = try holdAckLogLock()
+        shared.beforeSet = { _ in
+            XCTAssertNil(nse.apply(records: [(self.ackKey("three"), AgentAck.Record(id: "a3", time: 3, version: "q3"))]))
+        }
+        XCTAssertNil(app.apply(records: [(ackKey("one"), AgentAck.Record(id: "a1", time: 1, version: "q1"))]))
+        release(held)
+
+        let reader = AckLog(directory: dir, legacyDefaults: shared, retryOwner: "ntfyShare")
+        XCTAssertEqual(reader.record(forKey: ackKey("one"), version: "q1")?.id, "a1")
+        XCTAssertEqual(reader.record(forKey: ackKey("three"), version: "q3")?.id, "a3", "the extension's kept ack survives")
+
+        // The app's next write folds both in and clears only its own list.
+        XCTAssertEqual(app.apply(records: [(ackKey("two"), AgentAck.Record(id: "a2", time: 2, version: "q2"))]), true)
+        let stored = try onDisk()
+        XCTAssertEqual(Set(stored.records.keys), Set([ackKey("one"), ackKey("two"), ackKey("three")]))
+        try FileManager.default.removeItem(at: dir.appendingPathComponent(AckLog.fileName))
+        XCTAssertEqual(reader.record(forKey: ackKey("three"), version: "q3")?.id, "a3",
+                       "only the extension clears the extension's list, on its own next write")
+        XCTAssertNil(reader.record(forKey: ackKey("one"), version: "q1"), "the app cleared its own")
     }
 }

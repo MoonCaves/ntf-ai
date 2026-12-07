@@ -198,6 +198,8 @@ struct AskAnswerView: View {
     var place: Place = .page
     var disabled = false
     var sending = false
+    var sent = false
+    var sentLabel: String? = nil
     var openPage: () -> Void = {}
     var onAnswer: (_ body: String, _ summary: String, _ written: Bool) -> Void
 
@@ -207,12 +209,12 @@ struct AskAnswerView: View {
     @State private var now = Date()
 
     private var off: Bool { disabled || schema.isExpired(now: now) || notification.isPastDeadline(now: now) }
-    private var phase: AnswerPhase { sending ? .sending : .idle }
+    private var phase: AnswerPhase { sending ? .sending : (sent ? .sent : .idle) }
 
     var body: some View {
         // No dimming here: the answer component draws its own readable disabled state.
         content
-            .disabled(off || sending)
+            .disabled(off || sending || sent)
             .onReceive(AskDeadline.ticks) { now = $0 }
             .confirmationDialog(confirmTitle, isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
                                 titleVisibility: .visible) {
@@ -235,7 +237,8 @@ struct AskAnswerView: View {
             // The options are peers the agent listed, so none is painted as the suggested one
             // (DESIGN-REVIEW-v2 S1); a red option is the destructive style and asks first.
             ActionBar(items: items, prominentId: nil, destructiveIds: destructive,
-                      sendingId: sending ? tapped : nil) { item in
+                      sendingId: sending ? tapped : nil,
+                      sentLabel: sent ? sentLabel : nil) { item in
                 guard let option = spec.options.first(where: { Self.optionId($0.key) == item.id }) else { return }
                 if option.destructive { confirming = option } else { tapped = item.id; send(.choice([option.key])) }
             }
@@ -466,8 +469,8 @@ struct AskDateRow: View {
     var clearable = false
     @ScaledMetric(relativeTo: .body) private var height = AnswerMetrics.height
 
-    private var lower: Date? { spec.min.flatMap { AskDates.pickerDate($0, mode: spec.mode) } }
-    private var upper: Date? { spec.max.flatMap { AskDates.pickerDate($0, mode: spec.mode) } }
+    private var lower: Date? { spec.min.flatMap { AskDates.pickerLower($0, mode: spec.mode) } }
+    private var upper: Date? { spec.max.flatMap { AskDates.pickerUpper($0, mode: spec.mode) } }
     private var components: DatePickerComponents {
         switch spec.mode {
         case .date: return [.date]
@@ -505,11 +508,11 @@ struct AskDateRow: View {
     @ViewBuilder private var picker: some View {
         let date = Binding(get: { self.date ?? AskDates.initial(spec) }, set: { self.date = $0 })
         let label = Text(label)
-        if let lower, let upper {
+        if let lower, let upper, lower <= upper {
             DatePicker(selection: date, in: lower...upper, displayedComponents: components) { label }
-        } else if let lower {
+        } else if let lower, upper == nil {
             DatePicker(selection: date, in: lower..., displayedComponents: components) { label }
-        } else if let upper {
+        } else if let upper, lower == nil {
             DatePicker(selection: date, in: ...upper, displayedComponents: components) { label }
         } else {
             DatePicker(selection: date, displayedComponents: components) { label }
@@ -533,10 +536,15 @@ struct AskDateField: View {
     /// Nil until the person taps Choose: nothing is sent that nobody picked.
     @State private var date: Date?
 
+    private var valid: Bool {
+        guard let date else { return false }
+        return AskSchema.validated(.date(AskDates.wire(date, mode: spec.mode)), input: .date(spec)) != nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             AskDateRow(spec: spec, label: AskDateRow.modeLabel(spec.mode), date: $date)
-            AskSendButton(title: String(localized: "Send"), phase: phase, enabled: date != nil) {
+            AskSendButton(title: String(localized: "Send"), phase: phase, enabled: valid) {
                 if let date { send(AskDates.wire(date, mode: spec.mode)) }
             }
             .accessibilityIdentifier("ask-send")

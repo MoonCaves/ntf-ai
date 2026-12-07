@@ -505,11 +505,31 @@ enum AskDates {
         }
     }
 
+    /// Earliest picker value whose wire format satisfies `min` (rounds `.datetime` up to the next
+    /// whole minute when `min` has non-zero seconds so `wire` never floors it below `min`).
+    static func pickerLower(_ text: String, mode: AskSchema.DateMode, timeZone: TimeZone = .current) -> Date? {
+        guard let date = pickerDate(text, mode: mode, timeZone: timeZone) else { return nil }
+        guard mode == .datetime else { return date }
+        return Date(timeIntervalSince1970: (date.timeIntervalSince1970 / 60).rounded(.up) * 60)
+    }
+
+    /// Latest picker value whose wire format satisfies `max`.
+    static func pickerUpper(_ text: String, mode: AskSchema.DateMode, timeZone: TimeZone = .current) -> Date? {
+        guard let date = pickerDate(text, mode: mode, timeZone: timeZone) else { return nil }
+        guard mode == .datetime else { return date }
+        return Date(timeIntervalSince1970: (date.timeIntervalSince1970 / 60).rounded(.down) * 60)
+    }
+
     /// Where a picker opens once the person taps Choose: now, moved inside the schema's range.
     static func initial(_ spec: AskSchema.DateSpec, now: Date = Date(), timeZone: TimeZone = .current) -> Date {
         var date = now
-        if let lower = spec.min.flatMap({ pickerDate($0, mode: spec.mode, timeZone: timeZone) }), date < lower { date = lower }
-        if let upper = spec.max.flatMap({ pickerDate($0, mode: spec.mode, timeZone: timeZone) }), date > upper { date = upper }
+        let lower = spec.min.flatMap { pickerLower($0, mode: spec.mode, timeZone: timeZone) }
+        let upper = spec.max.flatMap { pickerUpper($0, mode: spec.mode, timeZone: timeZone) }
+        if let lower, date < lower { date = lower }
+        if let upper, date > upper { date = upper }
+        if let lower, let upper, lower > upper {
+            date = spec.min.flatMap { pickerDate($0, mode: spec.mode, timeZone: timeZone) } ?? now
+        }
         return date
     }
 
@@ -795,9 +815,13 @@ enum AgentReminder {
 
 /// Which reminders alerted, per question, in the app group so the app and the extension share it.
 final class ReminderLog {
-    static let shared = ReminderLog(defaults: AgentAck.defaults)
+    static let shared = ReminderLog(directory: SharedStateFile<[String: Record]>.sharedDirectory,
+                                    legacyDefaults: AgentAck.defaults)
+    static let fileName = "agent-reminders.v2.json"
     static let defaultsKey = "agentReminders.v1"
     static let limit = 500
+    /// Process-wide lock for `defaults:` test instances so separate handles to the same suite serialize.
+    private static let defaultsLock = NSRecursiveLock()
 
     struct Record: Codable, Equatable {
         var alerts: [Date]
@@ -805,38 +829,107 @@ final class ReminderLog {
         var ids: [String]
     }
 
-    private let defaults: UserDefaults
-    private let lock = NSLock()
+    private let defaults: UserDefaults?
+    private let file: SharedStateFile<[String: Record]>?
 
-    init(defaults: UserDefaults) { self.defaults = defaults }
+    #if DEBUG
+    var cacheDecodeCountForTesting: Int { file?.decodeCount ?? 0 }
+    #endif
 
-    private func all() -> [String: Record] {
-        guard let data = defaults.data(forKey: Self.defaultsKey),
+    init(directory: URL, legacyDefaults: UserDefaults? = nil) {
+        self.file = SharedStateFile<[String: Record]>(name: Self.fileName, directory: directory)
+        self.defaults = legacyDefaults
+    }
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        self.file = nil
+    }
+
+    private func legacyRecords() -> [String: Record] {
+        guard let defaults,
+              let data = defaults.data(forKey: Self.defaultsKey),
               let decoded = try? JSONDecoder().decode([String: Record].self, from: data) else { return [:] }
         return decoded
     }
 
+    private func readAll() -> [String: Record] {
+        if let file {
+            switch file.loadCached() {
+            case .value(let records): return records
+            case .missing: return legacyRecords()
+            case .unreadable: return [:]
+            }
+        }
+        Self.defaultsLock.lock()
+        defer { Self.defaultsLock.unlock() }
+        return legacyRecords()
+    }
+
+    private func mutateAll(_ mutate: (inout [String: Record]) -> Bool) {
+        if let file {
+            let written = file.update { stored -> (write: Bool, result: Void) in
+                let migrating = (stored == nil)
+                var records = stored ?? self.legacyRecords()
+                guard mutate(&records) else { return (false, ()) }
+                stored = records
+                if migrating { self.defaults?.removeObject(forKey: Self.defaultsKey) }
+                return (true, ())
+            }
+            // A lost reminder record costs at most one extra or one missing reminder alert; it never
+            // keeps a question waiting, so it isn't retried. It is logged so a pattern shows.
+            if written == nil { Log.e("ReminderLog", "Cannot write \(Self.fileName); reminder bookkeeping dropped") }
+        } else {
+            Self.defaultsLock.lock()
+            var records = legacyRecords()
+            if mutate(&records), let defaults, let data = try? JSONEncoder().encode(records) {
+                defaults.set(data, forKey: Self.defaultsKey)
+            }
+            Self.defaultsLock.unlock()
+        }
+    }
+
     func record(forKey key: String) -> Record? {
-        lock.lock(); defer { lock.unlock() }
-        return all()[key]
+        readAll()[key]
     }
 
     func isAlerting(id: String, key: String) -> Bool {
         record(forKey: key)?.ids.contains(id) == true
     }
 
-    func recordAlert(id: String, key: String, at date: Date = Date()) {
-        lock.lock(); defer { lock.unlock() }
-        var records = all()
+    /// Everything one save found, in one locked write (REVIEW-ROUND2 S-A): resets first, then the
+    /// alerts, as the save decided them in that order.
+    func apply(resets: Set<String>, alerts: [(key: String, id: String, at: Date)]) {
+        guard !resets.isEmpty || !alerts.isEmpty else { return }
+        mutateAll { records in
+            var changed = false
+            for key in resets where records.removeValue(forKey: key) != nil { changed = true }
+            for alert in alerts { changed = Self.add(alert.id, key: alert.key, at: alert.at, to: &records) || changed }
+            return changed
+        }
+    }
+
+    private static func add(_ id: String, key: String, at date: Date, to records: inout [String: Record]) -> Bool {
         var record = records[key] ?? Record(alerts: [], ids: [])
-        guard !record.ids.contains(id) else { return }
+        guard !record.ids.contains(id) else { return false }
         record.alerts.append(date)
         record.ids.append(id)
         records[key] = record
-        if records.count > Self.limit {
+        if records.count > limit {
             let oldest = records.sorted { ($0.value.alerts.max() ?? .distantPast) < ($1.value.alerts.max() ?? .distantPast) }
-            oldest.prefix(records.count - Self.limit).forEach { records[$0.key] = nil }
+            oldest.prefix(records.count - limit).forEach { records[$0.key] = nil }
         }
-        if let data = try? JSONEncoder().encode(records) { defaults.set(data, forKey: Self.defaultsKey) }
+        return true
+    }
+
+    func reset(forKey key: String) {
+        mutateAll { records in
+            guard records.removeValue(forKey: key) != nil else { return false }
+            return true
+        }
+    }
+
+    func recordAlert(id: String, key: String, at date: Date = Date()) {
+        mutateAll { Self.add(id, key: key, at: date, to: &$0) }
     }
 }

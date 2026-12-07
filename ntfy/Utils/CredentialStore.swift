@@ -263,18 +263,35 @@ final class KeychainCredentialStore: CredentialStoring, TopicSecretStoring {
     /// Falling back to the target's default access group keeps the app functional rather than
     /// failing every auth'd request. It does mean the app and the NSE would stop sharing, so the
     /// fallback is logged loudly; in a correctly-provisioned build it never triggers.
-    private static let usesAccessGroup: Bool = {
-        var probe: [String: Any] = [
+    static func accessGroupProbeAttributes() -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: passwordService,
             kSecAttrAccount as String: "__entitlement_probe__",
             kSecAttrAccessGroup as String: accessGroup,
+            // Available after first unlock, matching the real secrets so locked NSE and
+            // background launches don't fail the probe with errSecInteractionNotAllowed.
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecValueData as String: Data("probe".utf8),
         ]
+    }
+
+    static func isAccessGroupAvailable(probeStatus status: OSStatus) -> Bool {
+        // Before first unlock, even an AfterFirstUnlock probe returns errSecInteractionNotAllowed;
+        // only errSecMissingEntitlement (or another non-lock error) means the group is unavailable.
+        status == errSecSuccess || status == errSecDuplicateItem || status == errSecInteractionNotAllowed
+    }
+
+    private static let usesAccessGroup: Bool = {
+        var probe = accessGroupProbeAttributes()
         let status = SecItemAdd(probe as CFDictionary, nil)
         if status == errSecSuccess || status == errSecDuplicateItem {
             probe.removeValue(forKey: kSecValueData as String)
+            probe.removeValue(forKey: kSecAttrAccessible as String)
             SecItemDelete(probe as CFDictionary)
+            return true
+        }
+        if isAccessGroupAvailable(probeStatus: status) {
             return true
         }
         Log.w(tag, "Keychain access group unavailable (OSStatus \(status)) — falling back to this "
