@@ -6,15 +6,17 @@ import MetricKit
 import CryptoKit
 
 enum DiagnosticKind: String, CaseIterable, Codable {
-    case crash, hang, cpu, diskWrite, launch
+    case crash, hang, cpu, diskWrite, launch, memory
 
-    var payloadKey: String {
+    /// Key in legacy `MXDiagnosticPayload` JSON (`nil` for kinds delivered only by iOS 27 `MetricManager`).
+    var payloadKey: String? {
         switch self {
         case .crash: return "crashDiagnostics"
         case .hang: return "hangDiagnostics"
         case .cpu: return "cpuExceptionDiagnostics"
         case .diskWrite: return "diskWriteExceptionDiagnostics"
         case .launch: return "appLaunchDiagnostics"
+        case .memory: return nil
         }
     }
 
@@ -25,6 +27,7 @@ enum DiagnosticKind: String, CaseIterable, Codable {
         case .cpu: return String(localized: "CPU usage")
         case .diskWrite: return String(localized: "Disk writes")
         case .launch: return String(localized: "App launch")
+        case .memory: return String(localized: "Memory limit")
         }
     }
 }
@@ -64,6 +67,9 @@ enum DiagnosticPrivacy {
                 safe["terminationReason"] = termination.reason
                 if let visibility = termination.processVisibility { safe["processVisibility"] = visibility }
                 if let limit = termination.watchdogLimit { safe["watchdogLimit"] = limit }
+            }
+            if let value = terminationCategory(metadata["terminationCategory"]) {
+                safe["terminationCategory"] = value
             }
             if let reason = metadata["exceptionReason"] as? [String: Any] {
                 var identifiers: [String: String] = [:]
@@ -170,6 +176,18 @@ enum DiagnosticPrivacy {
         return TerminationSummary(reason: reason, processVisibility: visibility, watchdogLimit: limit)
     }
 
+    private static let knownTerminationCategories: Set<String> = [
+        "badAccess", "abnormal", "illegalInstruction", "watchdog", "taskTimeout", "fileLock"
+    ]
+
+    /// Closed-set OS termination category (iOS 27 `CrashDiagnostic.TerminationCategory`).
+    /// Any unrecognized non-empty value becomes `"other"` so free text can never survive.
+    private static func terminationCategory(_ input: Any?) -> String? {
+        guard let value = input as? String,
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return knownTerminationCategories.contains(value) ? value : "other"
+    }
+
     private static func firstCapture(of regex: NSRegularExpression, in text: String, range: NSRange) -> String? {
         guard let match = regex.firstMatch(in: text, range: range),
               let capture = Range(match.range(at: 1), in: text) else { return nil }
@@ -182,6 +200,152 @@ enum DiagnosticPrivacy {
               value.range(of: "^(?:" + pattern + ")$", options: .regularExpression)?.upperBound == value.endIndex else { return nil }
         return value
     }
+
+    #if compiler(>=6.4)
+    /// Converts an iOS 27 `MetricKit.DiagnosticReport` into the raw dictionary shape accepted by `project(_:)`.
+    /// Free-text and identifying fields (`bundleIdentifier`, `regionFormat`, `signpostData`, `states`,
+    /// `virtualMemoryRegionInfo`, exception prose) are omitted before projection; `project(_:)` still enforces
+    /// every grammar and closed-set check.
+    @available(iOS 27.0, *)
+    static func rawDiagnostic(from report: MetricKit.DiagnosticReport) -> (kind: DiagnosticKind, diagnostic: [String: Any])? {
+        let env = report.environment
+        let os = env.osVersion
+        let osString = os.buildNumber.isEmpty
+            ? "\(os.platform) \(os.number)"
+            : "\(os.platform) \(os.number) (\(os.buildNumber))"
+        var metadata: [String: Any] = [
+            "appVersion": env.applicationVersion,
+            "appBuildVersion": env.applicationBuildVersion,
+            "osVersion": osString,
+            "deviceType": env.deviceType,
+            "platformArchitecture": env.platformArchitecture,
+            "isTestFlightApp": NSNumber(value: env.isTestFlightApp),
+            "lowPowerModeEnabled": NSNumber(value: env.lowPowerModeEnabled)
+        ]
+        if let pid = env.pid { metadata["pid"] = NSNumber(value: Int64(pid)) }
+
+        let kind: DiagnosticKind
+        let tree: MetricKit.CallStackTree
+        switch report.result {
+        case .crash(let crash):
+            kind = .crash
+            tree = crash.callStackTree
+            if let type = crash.exceptionType { metadata["exceptionType"] = NSNumber(value: type) }
+            if let code = crash.exceptionCode { metadata["exceptionCode"] = NSNumber(value: code) }
+            if let signal = crash.signal { metadata["signal"] = NSNumber(value: signal) }
+            if let reason = crash.terminationReason { metadata["terminationReason"] = reason.rawValue }
+            if let category = crash.terminationCategory {
+                metadata["terminationCategory"] = terminationCategoryToken(category)
+            }
+            if let exc = crash.exceptionReason {
+                metadata["exceptionReason"] = ["exceptionName": exc.exceptionName, "className": exc.className]
+            }
+        case .hang(let hang):
+            kind = .hang
+            tree = hang.callStackTree
+            if let value = formatDuration(hang.hangDuration) { metadata["hangDuration"] = value }
+        case .cpuException(let cpu):
+            kind = .cpu
+            tree = cpu.callStackTree
+            if let value = formatDuration(cpu.totalCPUTime) { metadata["totalCPUTime"] = value }
+            if let value = formatDuration(cpu.totalSampledTime) { metadata["totalSampledTime"] = value }
+        case .diskWriteException(let disk):
+            kind = .diskWrite
+            tree = disk.callStackTree
+            if let value = formatStorage(disk.totalBytesWritten) { metadata["totalWritesCaused"] = value }
+        case .appLaunch(let launch):
+            kind = .launch
+            tree = launch.callStackTree
+            if let value = formatDuration(launch.launchDuration) { metadata["launchDuration"] = value }
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        case .memoryException(let memory):
+            kind = .memory
+            tree = memory.callStackTree
+        #endif
+        @unknown default:
+            return nil
+        }
+        return (kind, ["diagnosticMetaData": metadata, "callStackTree": rawCallStackTree(tree)])
+    }
+
+    @available(iOS 27.0, *)
+    private static func terminationCategoryToken(_ category: CrashDiagnostic.TerminationCategory) -> String {
+        switch category {
+        case .badAccess: return "badAccess"
+        case .abnormal: return "abnormal"
+        case .illegalInstruction: return "illegalInstruction"
+        case .watchdog: return "watchdog"
+        case .taskTimeout: return "taskTimeout"
+        case .fileLock: return "fileLock"
+        default: return "other"
+        }
+    }
+
+    @available(iOS 27.0, *)
+    private static func rawCallStackTree(_ tree: MetricKit.CallStackTree) -> [String: Any] {
+        [
+            "callStackPerThread": tree.callStackPerThread,
+            "callStacks": tree.callStackThreads.prefix(256).map { thread -> [String: Any] in
+                var item: [String: Any] = [
+                    "callStackRootFrames": rawFrames(thread.rootFrames, in: tree, depth: 0)
+                ]
+                if let attributed = thread.threadAttributed {
+                    item["threadAttributed"] = attributed
+                }
+                return item
+            }
+        ]
+    }
+
+    @available(iOS 27.0, *)
+    private static func rawFrames(_ frames: ContiguousArray<MetricKit.CallStackFrame>,
+                                  in tree: MetricKit.CallStackTree, depth: Int) -> [[String: Any]] {
+        guard depth < 128 else { return [] }
+        return frames.prefix(512).map { frame in
+            var item: [String: Any] = [:]
+            if let address = frame.address { item["address"] = NSNumber(value: address) }
+            if let offset = frame.offsetIntoBinaryTextSegment { item["offsetIntoBinaryTextSegment"] = NSNumber(value: offset) }
+            if let count = frame.sampleCount { item["sampleCount"] = NSNumber(value: count) }
+            if let uuid = frame.binaryUUID { item["binaryUUID"] = uuid.uuidString }
+            if let name = frame.binaryName(from: tree) { item["binaryName"] = name }
+            if !frame.subFrames.isEmpty { item["subFrames"] = rawFrames(frame.subFrames, in: tree, depth: depth + 1) }
+            return item
+        }
+    }
+
+    private static func formatDuration(_ measurement: Measurement<UnitDuration>) -> String? {
+        let seconds = measurement.converted(to: .seconds).value
+        guard seconds.isFinite, seconds >= 0 else { return nil }
+        if seconds == 0 || seconds >= 1 { return formatScalar(seconds, unit: "sec") }
+        let ms = measurement.converted(to: .milliseconds).value
+        if ms >= 1 { return formatScalar(ms, unit: "ms") }
+        let us = measurement.converted(to: .microseconds).value
+        if us >= 1 { return formatScalar(us, unit: "µs") }
+        return formatScalar(measurement.converted(to: .nanoseconds).value, unit: "ns")
+    }
+
+    private static func formatStorage(_ measurement: Measurement<UnitInformationStorage>) -> String? {
+        let bytes = measurement.converted(to: .bytes).value
+        guard bytes.isFinite, bytes >= 0 else { return nil }
+        if bytes >= 1_000_000_000 { return formatScalar(measurement.converted(to: .gigabytes).value, unit: "GB") }
+        if bytes >= 1_000_000 { return formatScalar(measurement.converted(to: .megabytes).value, unit: "MB") }
+        if bytes >= 1_000 { return formatScalar(measurement.converted(to: .kilobytes).value, unit: "kB") }
+        return formatScalar(bytes, unit: "bytes")
+    }
+
+    private static func formatScalar(_ value: Double, unit: String) -> String? {
+        guard value.isFinite, value >= 0 else { return nil }
+        let rounded = (value * 1000).rounded() / 1000
+        guard rounded < 1e15 else { return nil }
+        if rounded == rounded.rounded(.towardZero) {
+            return "\(Int64(rounded)) \(unit)"
+        }
+        var text = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), rounded)
+        while text.last == "0" { text.removeLast() }
+        if text.last == "." { text.removeLast() }
+        return "\(text) \(unit)"
+    }
+    #endif
 }
 
 /// App-private, excluded from backup. UI and MetricKit callbacks share this lock; no raw data is logged.
@@ -212,21 +376,75 @@ final class DiagnosticReportStore {
         let end = Self.parseDate(object["timeStampEnd"]) ?? now()
         guard end >= now().addingTimeInterval(-Self.maximumAge), end <= now().addingTimeInterval(86400) else { return }
         for kind in DiagnosticKind.allCases {
-            for diagnostic in (object[kind.payloadKey] as? [[String: Any]] ?? []).prefix(Self.maximumCount) {
-                let safe: [String: Any] = ["schemaVersion": 1, "kind": kind.rawValue,
-                                          "reportingPeriodEnd": ISO8601DateFormatter().string(from: end),
-                                          "diagnostic": DiagnosticPrivacy.project(diagnostic)]
-                let data = try JSONSerialization.data(withJSONObject: safe, options: [.sortedKeys, .prettyPrinted])
-                guard data.count <= Self.maximumReportBytes else { continue }
-                let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                let url = directory.appendingPathComponent("ntfy-\(kind.rawValue)-\(hash).json")
-                if !FileManager.default.fileExists(atPath: url.path) {
-                    try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                }
-                try prune() // Bound disk use even if one callback has many diagnostics.
+            guard let key = kind.payloadKey else { continue }
+            for diagnostic in (object[key] as? [[String: Any]] ?? []).prefix(Self.maximumCount) {
+                try persistLocked(kind: kind, end: end, diagnostic: diagnostic)
             }
         }
         DispatchQueue.main.async { NotificationCenter.default.post(name: Self.changed, object: nil) }
+    }
+
+    #if compiler(>=6.4)
+    @available(iOS 27.0, *)
+    func receive(_ report: MetricKit.DiagnosticReport) throws {
+        guard let extracted = DiagnosticPrivacy.rawDiagnostic(from: report) else { return }
+        let end = report.timeRange.end
+        lock.lock(); defer { lock.unlock() }
+        try prepareDirectory()
+        guard end >= now().addingTimeInterval(-Self.maximumAge), end <= now().addingTimeInterval(86400) else { return }
+        try persistLocked(kind: extracted.kind, end: end, diagnostic: extracted.diagnostic)
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.changed, object: nil) }
+    }
+    #endif
+
+    private func persistLocked(kind: DiagnosticKind, end: Date, diagnostic: [String: Any]) throws {
+        let safe: [String: Any] = ["schemaVersion": 1, "kind": kind.rawValue,
+                                   "reportingPeriodEnd": ISO8601DateFormatter().string(from: end),
+                                   "diagnostic": DiagnosticPrivacy.project(diagnostic)]
+        let data = try JSONSerialization.data(withJSONObject: safe, options: [.sortedKeys, .prettyPrinted])
+        guard data.count <= Self.maximumReportBytes else { return }
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let url = directory.appendingPathComponent("ntfy-\(kind.rawValue)-\(hash).json")
+        if FileManager.default.fileExists(atPath: url.path) {
+            try prune()
+            return
+        }
+        // If the same crash arrives with and without iOS 27's terminationCategory, keep one file (preferring the richer record).
+        if kind == .crash, let fingerprint = Self.canonicalCrashFingerprint(safe) {
+            let incomingHasCategory = Self.hasTerminationCategory(safe)
+            var superseded: [URL] = []
+            for entry in try entries() where entry.report.kind == .crash {
+                guard let existingData = try? Data(contentsOf: entry.url),
+                      let existingObject = (try? JSONSerialization.jsonObject(with: existingData)) as? [String: Any],
+                      Self.canonicalCrashFingerprint(existingObject) == fingerprint else { continue }
+                if Self.hasTerminationCategory(existingObject) && !incomingHasCategory {
+                    try prune()
+                    return
+                }
+                superseded.append(entry.url)
+            }
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            for oldURL in superseded { try? FileManager.default.removeItem(at: oldURL) }
+        } else {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+        try prune() // Bound disk use even if one callback has many diagnostics.
+    }
+
+    private static func hasTerminationCategory(_ report: [String: Any]) -> Bool {
+        let meta = (report["diagnostic"] as? [String: Any])?["diagnosticMetaData"] as? [String: Any]
+        return meta?["terminationCategory"] != nil
+    }
+
+    private static func canonicalCrashFingerprint(_ report: [String: Any]) -> Data? {
+        var stripped = report
+        if var diagnostic = stripped["diagnostic"] as? [String: Any],
+           var meta = diagnostic["diagnosticMetaData"] as? [String: Any] {
+            meta.removeValue(forKey: "terminationCategory")
+            diagnostic["diagnosticMetaData"] = meta
+            stripped["diagnostic"] = diagnostic
+        }
+        return try? JSONSerialization.data(withJSONObject: stripped, options: [.sortedKeys])
     }
 
     func reports() throws -> [DiagnosticReport] {
@@ -309,11 +527,73 @@ final class DiagnosticReportStore {
 final class DiagnosticSubscriber: NSObject, MXMetricManagerSubscriber {
     static let shared = DiagnosticSubscriber()
     private let queue = DispatchQueue(label: "DiagnosticReports", qos: .utility)
+    private let stateLock = NSLock()
+    private var started = false
+    #if compiler(>=6.4)
+    /// Retained for the app's lifetime on iOS 27+ (MetricManager is not a shared singleton).
+    private var metricManagerBox: AnyObject?
+    private var diagnosticTask: Task<Void, Never>?
+    #endif
+
+    /// On iOS 27+ (when built with Xcode 27 / iOS 27 SDK), `MetricManager` replaces the deprecated
+    /// `MXMetricManager` subscriber so a crash is not delivered twice or split across two managers.
+    /// Older SDK builds and iOS 15–26 keep `MXMetricManager.shared`.
+    static var usesMetricManager: Bool {
+        #if compiler(>=6.4)
+        if #available(iOS 27.0, *) { return true }
+        #endif
+        return false
+    }
+
+    #if compiler(>=6.4)
+    @available(iOS 27.0, *)
+    static func consume<S: AsyncSequence>(_ reports: S, into store: DiagnosticReportStore) async
+    where S.Element == MetricKit.DiagnosticReport, S.Failure == Never {
+        for await report in reports {
+            // Intentionally no error log: errors and report descriptions may contain user text.
+            try? store.receive(report)
+        }
+    }
+    #endif
 
     func start() {
+        stateLock.lock()
+        guard !started else { stateLock.unlock(); return }
+        started = true
+        stateLock.unlock()
+
         queue.async { _ = try? DiagnosticReportStore.shared.reports() }
+        #if compiler(>=6.4)
+        if #available(iOS 27.0, *) {
+            startMetricManager()
+        } else {
+            MXMetricManager.shared.add(self)
+        }
+        #else
         MXMetricManager.shared.add(self)
+        #endif
     }
+
+    #if compiler(>=6.4)
+    @available(iOS 27.0, *)
+    private func startMetricManager() {
+        let task = Task.detached(priority: .utility) { [weak self] in
+            let manager = MetricManager()
+            self?.storeMetricManager(manager)
+            await Self.consume(manager.diagnosticReports, into: DiagnosticReportStore.shared)
+        }
+        stateLock.lock()
+        diagnosticTask = task
+        stateLock.unlock()
+    }
+
+    @available(iOS 27.0, *)
+    private func storeMetricManager(_ manager: MetricManager) {
+        stateLock.lock()
+        metricManagerBox = manager
+        stateLock.unlock()
+    }
+    #endif
 
     #if DEBUG
     /// Simulator verification only; the fixture takes exactly the production intake path.
