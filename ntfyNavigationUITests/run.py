@@ -43,7 +43,7 @@ group_id = info["AppGroupId"]
 harness = args.output.resolve() / "NotificationHarness.dylib"
 run("xcrun", "--sdk", "iphonesimulator", "clang", "-arch", "arm64", "-mios-simulator-version-min=16.4",
     "-fobjc-arc", "-dynamiclib", "-framework", "Foundation", "-framework", "UIKit", "-framework",
-    "UserNotifications", str(root / "NotificationHarness.m"), "-o", str(harness))
+    "UserNotifications", "-lsqlite3", str(root / "NotificationHarness.m"), "-o", str(harness))
 run("codesign", "-s", "-", str(harness))
 # A not-running app is normal before installation.
 subprocess.run(["xcrun", "simctl", "terminate", args.udid, bundle_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -126,5 +126,13 @@ if not args.only:
                                  "testWaitingRowOnlyTheButtonAnswers", "testTopicCardOnlyTheButtonAnswers",
                                  "testTopicMenuConfirmationsShow", "testAgentReplyCapture",
                                  "testProtocolTagsCapture", "testAgentAckCapture",
-                                 "testClearWaitingTouchAndHoldAsksFirst"]]
+                                 "testClearWaitingTouchAndHoldAsksFirst",
+                                 "testCompactLayoutTogglesInMenusAndContextMenus",
+                                 "testFloatingBarsAndToastsSwallowTaps",
+                                 "testControlsSweepTopicsAndMenus",
+                                 "testControlsSweepSheets",
+                                 "testControlsSweepSettingsAndSearch",
+                                 "testSearchTabAndSelectMessagesRegression",
+                                 "testSelectMessagesContrastOnIPad",
+                                 "testEncryptionHelpCopySnippetReachableAtAX5"]]
 run(*command)

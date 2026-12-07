@@ -3,7 +3,6 @@
 import CoreData
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 // The parts every message surface shares (DIRECTIONS 1.5): Inbox rows, topic cards, the message
 // page and search results. One family, so the same question reads the same wherever it shows.
@@ -1559,7 +1558,7 @@ struct CompactAttachmentThumbnail: View {
 
         if !isExpired, let remoteUrl = notification.attachmentRemoteUrl() {
             Button(String(localized: "Copy URL")) {
-                UIPasteboard.general.setValue(remoteUrl.absoluteString, forPasteboardType: UTType.plainText.identifier)
+                UIPasteboard.general.string = remoteUrl.absoluteString
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 onCopy()
             }
@@ -1585,7 +1584,7 @@ struct MessageRowActions: ViewModifier {
             .shareSheet($shareRequest)
             .contextMenu {
                 Button {
-                    UIPasteboard.general.setValue(notification.shareText, forPasteboardType: UTType.plainText.identifier)
+                    UIPasteboard.general.string = notification.shareText
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     onCopy()
                 } label: {
@@ -1655,6 +1654,20 @@ enum CardSpacing {
     static var sourceToTitle: CGFloat { line + afterSource }
     static var wordsToControls: CGFloat { line + beforeControls }
     static var betweenCards: CGFloat { rowEdge * 2 }
+}
+
+/// Disables the row-open tap gesture in `List(selection:)` edit mode (without introducing a
+/// `_ConditionalContent` branch that would disturb List cell sizing) so tapping a row in
+/// `Select messages` reaches UIKit's multi-selection recognizer instead of being swallowed.
+private struct CardOpenTap: ViewModifier {
+    let enabled: Bool
+    let open: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .gesture(TapGesture().onEnded(open), including: enabled ? .all : .none)
+    }
 }
 
 /// A message as a card: the whole short message with its answers in place. Long text stops at
@@ -1747,8 +1760,7 @@ struct MessageCard: View {
                 }
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture { if !editing { open(false) } }
+        .modifier(CardOpenTap(enabled: !editing) { open(false) })
         .modifier(LinkOpener(url: $browserURL))
         .accessibilityElement(children: .contain)
         .accessibilityValue(showsUnread ? String(localized: "Unread") : "")

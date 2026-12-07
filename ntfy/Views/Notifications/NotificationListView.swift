@@ -35,7 +35,7 @@ struct NotificationListView: View {
     /// Names shared by topics on different servers, read once on appear for the subtitle rule.
     @State private var ambiguousNames = Set<String>()
     @State private var editMode = EditMode.inactive
-    @State private var selection = Set<Notification>()
+    @State private var selection = Set<NSManagedObjectID>()
     @State private var heldUnread = HeldUnreadMarkers<NSManagedObjectID>()
     
     @State private var showAlert = false
@@ -274,7 +274,7 @@ struct NotificationListView: View {
                 if editMode == .active {
                     Button(String(localized: "Done")) {
                         editMode = .inactive
-                        selection = Set<Notification>()
+                        selection = Set<NSManagedObjectID>()
                     }
                     .accessibilityIdentifier("select-done")
                 }
@@ -367,6 +367,12 @@ struct NotificationListView: View {
                     .modifier(MessageRowActions(notification: notification, heldUnread: held,
                                                 onReleaseHeldUnread: { heldUnread.release(notification.objectID) },
                                                 onCopy: showCopyConfirmation))
+                    // On iPadOS (and the iPad app on Apple Silicon Macs), List(selection:) fills
+                    // selected rows with AccentColor behind Color.primary text (dark green behind
+                    // black in light mode, bright mint behind white in dark mode). Supplying the
+                    // neutral selection gray for selected rows restores iPhone-level contrast while
+                    // leaving unselected rows, action buttons, and the accent checkmark untouched.
+                    .listRowBackground(editMode == .active && selection.contains(notification.objectID) ? Color(UIColor.systemGray4) : nil)
             }
         }
         if notificationsModel.hasOlder {
@@ -476,7 +482,7 @@ struct NotificationListView: View {
                 Section {
                     Button {
                         editMode = .active
-                        selection = Set<Notification>()
+                        selection = Set<NSManagedObjectID>()
                     } label: {
                         Label(String(localized: "Select messages"), systemImage: AppSymbol.select)
                     }
@@ -591,8 +597,9 @@ struct NotificationListView: View {
     }
     
     private func deleteSelected() {
-        store.delete(notifications: selection)
-        selection = Set<Notification>()
+        let chosen = Set(notificationsModel.notifications.filter { selection.contains($0.objectID) })
+        store.delete(notifications: chosen)
+        selection = Set<NSManagedObjectID>()
         editMode = .inactive
     }
     
@@ -971,6 +978,7 @@ struct CopiedToast: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(Capsule().fill(Color("BrandFill")))
+            .modifier(AbsorbsTaps(shape: Capsule()))
             .onAppear {
                 UIAccessibility.post(notification: .announcement, argument: String(localized: "Copied"))
             }
