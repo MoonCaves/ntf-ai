@@ -14,6 +14,7 @@ struct SubscriptionAddView: View {
     @State private var topic: String = ""
     @State private var useAnother: Bool = false
     @State private var baseUrl: String = ""
+    @FocusState private var serverFieldFocused: Bool
     
     @State private var showLogin: Bool = false
     @State private var showAccountTopics = false
@@ -66,6 +67,11 @@ struct SubscriptionAddView: View {
                     permissionPrimingView(topicUrl: primingTopicUrl)
                 } else {
                     addView
+                        // Cmd-Return subscribes from either field. It's the content's key command: in
+                        // this NavigationView a toolbar button's shortcut never fired (OBSERVED 2026-12-07).
+                        .background(Button(String(localized: "Subscribe"), action: submitFromKeyboard)
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true))
                 }
             }
                 .background(Group {
@@ -89,6 +95,16 @@ struct SubscriptionAddView: View {
         TextField(String(localized: "Topic name"), text: $topic)
             .disableAutocapitalization()
             .disableAutocorrection(true)
+            .submitLabel(SubscriptionAddReturn.topicField(useAnother: useAnother).label)
+            .onSubmit {
+                if SubscriptionAddReturn.topicField(useAnother: useAnother) == .nextField { serverFieldFocused = true }
+            }
+    }
+
+    /// Return in the server field, the form's last, and Cmd-Return subscribe as the Subscribe button does.
+    private func submitFromKeyboard() {
+        guard !loading, isAddViewValid() else { return }
+        subscribeOrShowLoginAction()
     }
 
     // On a public server the topic name is the password, and a newcomer has no idea what makes a
@@ -152,6 +168,9 @@ struct SubscriptionAddView: View {
                             .accessibilityHint(SubscriptionAddServer.placeholder(defaultBaseUrl: store.getDefaultBaseUrl()))
                             .disableAutocapitalization()
                             .disableAutocorrection(true)
+                            .focused($serverFieldFocused)
+                            .submitLabel(.join)
+                            .onSubmit(submitFromKeyboard)
                     }
                 }
                 if let user = store.getTransportCredential(baseUrl: selectedBaseUrl) {
@@ -560,6 +579,19 @@ struct SubscriptionAddView_Previews: PreviewProvider {
     }
 }
 
+/// What Return does in Add topic's topic field. It never subscribes: the server choice sits below
+/// it, and on a public server the topic name is the password, so a habitual Return before reaching
+/// "Use another server" would subscribe a private name on the public server. With the toggle on,
+/// Return moves to the server field, whose Return subscribes; with it off, it puts the keyboard away.
+/// Cmd-Return on Subscribe works from either field.
+enum SubscriptionAddReturn: Equatable {
+    case nextField, done
+
+    static func topicField(useAnother: Bool) -> SubscriptionAddReturn { useAnother ? .nextField : .done }
+
+    var label: SubmitLabel { self == .nextField ? .next : .done }
+}
+
 // Resolves the same address for validation, authentication and subscription creation.
 enum SubscriptionAddServer {
     static func selectedBaseUrl(useAnother: Bool, input: String, defaultBaseUrl: String) -> String {
@@ -575,12 +607,16 @@ enum SubscriptionAddServer {
 
 /// Shared by single-topic subscribe and account imports; server-specific delivery guidance wins.
 enum SubscriptionPermissionCopy {
-    static func message(baseUrl: String, topicURL: String, topicCount: Int) -> String {
+    /// A Mac has no lock screen, so there the copy says where messages show up instead.
+    static func message(baseUrl: String, topicURL: String, topicCount: Int,
+                        onMac: Bool = ProcessInfo.processInfo.isiOSAppOnMac) -> String {
         // With the bridge on, ntfy.sh topics get lock-screen banners like any other, so ask as usual.
         if !Config.ntfyShBridgeEnabled, let hint = Config.ntfyShDeliveryHint(baseUrl: baseUrl, bridgeOn: false) { return hint }
         if topicCount > 1 {
+            if onMac { return String(localized: "Allow notifications so messages sent to the topics you added show up on your Mac, even when the app is closed. You'll be asked for permission next.") }
             return String(localized: "Allow notifications so messages sent to the topics you added show up on your lock screen, even when the app is closed. You'll be asked for permission next.")
         }
+        if onMac { return String(localized: "Allow notifications so each message sent to \(shortUrl(url: topicURL)) shows up on your Mac, even when the app is closed. You'll be asked for permission next.") }
         return String(localized: "Allow notifications so each message sent to \(shortUrl(url: topicURL)) shows up on your lock screen, even when the app is closed. You'll be asked for permission next.")
     }
 }

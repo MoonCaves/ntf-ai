@@ -12013,3 +12013,178 @@ final class PasteboardPlainTextTypeTests: XCTestCase {
         XCTAssertEqual(offenders, [], "copy with `.string =` so the Mac gets public.utf8-plain-text")
     }
 }
+
+/// Keyboard and menu behaviour for the Mac (the iPad app on Apple Silicon) and iPads with a keyboard.
+/// These live in SwiftUI modifiers a unit test can't press, so most checks read the source; each was
+/// seen failing on the Mac test copy on 2026-12-07 (leg M2).
+final class MacKeyboardTests: XCTestCase {
+    private func source(_ path: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    }
+
+    private func count(_ needle: String, in text: String) -> Int {
+        text.components(separatedBy: needle).count - 1
+    }
+
+    /// `.commands` in the App body is not rebuilt when the delegate's unread count changes, so a
+    /// `.disabled` there left Mark all read dimmed, and Cmd-Shift-U dead, with 10 unread.
+    func testMenuCommandStateIsObservedByAViewNotTheAppBody() throws {
+        let text = try source("ntfy/App/AppMain.swift")
+        let appBody = text.components(separatedBy: "struct MarkAllReadCommands").first ?? text
+        XCTAssertEqual(count(".disabled(", in: appBody), 0, "enabled state in the App body goes stale on the Mac")
+        XCTAssertTrue(text.contains("@ObservedObject var delegate: AppDelegate"))
+    }
+
+    /// Cmd-Z after Mark all read is Edit > Undo: the batch registers with the window's undo manager
+    /// while the Undo bar shows and leaves it when the window closes.
+    @MainActor
+    func testMarkAllReadRegistersWithTheUndoManagerUntilItsWindowCloses() throws {
+        let store = Store(inMemory: true)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "mac-undo-\(UUID().uuidString)"))
+        let sub = store.saveSubscription(baseUrl: "https://mac-undo.invalid", topic: "deploys")
+        let now = Int64(Date().timeIntervalSince1970)
+        store.save(notificationsFromMessages: [
+            Message(id: "u-1", time: now - 20, event: "message", topic: "deploys", message: "one"),
+            Message(id: "u-2", time: now - 10, event: "message", topic: "deploys", message: "two"),
+        ], withSubscription: sub)
+        store.clearPublisher = { _, done in done(.sent) }
+        store.wakePublisher = { _, done in done() }
+        store.clearPacer = ClearPacer()
+        // Paced clears never run here: a synchronous scheduler with a real clock re-pumps until the stack overflows.
+        store.clearPacer.schedule = { _, _ in }
+        var scheduled: DispatchWorkItem?
+        let undo = MarkAllReadUndo(store: store, defaults: defaults, center: NotificationCenter(), observeLifecycle: false,
+                                   schedule: { _, work in let item = DispatchWorkItem(block: work); scheduled = item; return item },
+                                   announce: { _ in })
+        let manager = UndoManager()
+        manager.groupsByEvent = false
+        undo.undoManager = { manager }
+
+        undo.markAllRead()
+        XCTAssertEqual(store.totalUnreadCount(), 0)
+        XCTAssertTrue(manager.canUndo, "Edit > Undo is on while the Undo bar shows")
+        XCTAssertEqual(manager.undoActionName, String(localized: "Mark all read"))
+
+        manager.undo()
+        XCTAssertEqual(store.totalUnreadCount(), 2, "Cmd-Z restores the unread messages")
+        XCTAssertNil(undo.activeBatchID)
+
+        undo.markAllRead()
+        XCTAssertTrue(manager.canUndo)
+        scheduled?.perform()
+        XCTAssertFalse(manager.canUndo, "once committed there is nothing left to undo")
+        XCTAssertEqual(store.totalUnreadCount(), 0)
+    }
+
+    /// Return in Add topic's topic field never subscribes: the server choice sits below it, and a
+    /// private topic name subscribed on the public server is leaked. It moves on, or puts the keyboard
+    /// away; only the server field's Return and Cmd-Return on Subscribe subscribe.
+    func testReturnInAddTopicSubscribesOnlyAfterTheServerChoice() throws {
+        XCTAssertEqual(SubscriptionAddReturn.topicField(useAnother: false), .done)
+        XCTAssertEqual(SubscriptionAddReturn.topicField(useAnother: true), .nextField)
+        let text = try source("ntfy/Views/Subscriptions/SubscriptionAddView.swift")
+        XCTAssertTrue(text.contains(".submitLabel(SubscriptionAddReturn.topicField(useAnother: useAnother).label)"))
+        XCTAssertTrue(text.contains("var label: SubmitLabel { self == .nextField ? .next : .done }"), "the key says what Return does")
+        XCTAssertEqual(count(".onSubmit(submitFromKeyboard)", in: text), 1, "only the server field subscribes on Return")
+        XCTAssertTrue(text.contains(".focused($serverFieldFocused)\n                            .submitLabel(.join)\n                            .onSubmit(submitFromKeyboard)"))
+        XCTAssertTrue(text.contains("guard !loading, isAddViewValid() else { return }"), "only a valid form subscribes")
+        XCTAssertTrue(text.contains(".background(Button(String(localized: \"Subscribe\"), action: submitFromKeyboard)\n                            .keyboardShortcut(.return, modifiers: .command)"))
+    }
+
+    /// Cmd-Return sends a typed answer or reply from a hardware keyboard while its field has focus;
+    /// Return keeps adding a line. The number field and complete forms send on Return.
+    func testAnswerFieldsSendFromAKeyboard() throws {
+        XCTAssertEqual(ReturnKeySends.shortcut, KeyboardShortcut(.return, modifiers: .command))
+        let page = try source("ntfy/Views/Notifications/MessagePageView.swift")
+        XCTAssertTrue(page.contains(".modifier(ReturnKeySends(active: focused))"), "only the focused field's Send")
+        XCTAssertTrue(page.contains("TextField(placeholder, text: $text).submitLabel(.send).onSubmit(submit)"))
+        let ask = try source("ntfy/Views/Notifications/AskAnswerView.swift")
+        XCTAssertTrue(ask.contains(".submitLabel(.send)\n                        .onSubmit(submit)"), "number answer")
+        XCTAssertEqual(count(".onSubmit { returnPressed(in: field.key) }", in: ask), 2, "form text and number fields")
+        XCTAssertEqual(count(".submitLabel(Self.submitLabel(for: field.key, fields: fields))", in: ask), 2)
+        XCTAssertTrue(ask.contains("fields.last?.key == key ? .send : .next"), "the last field's key says Send")
+    }
+
+    /// In a form, Return moves to the next field and only the last field sends, once the form is
+    /// complete: Return in field 1 must not send before the person reaches the optional fields.
+    func testFormReturnMovesOnAndOnlyTheLastFieldSends() {
+        let text = AskSchema.Input.text(.init(placeholder: nil, max: 60))
+        let number = AskSchema.Input.number(.init(min: 0, max: 9, step: 1, unit: nil))
+        let choice = AskSchema.Input.choice(.init(options: [.init(key: "a", label: "A", destructive: false)],
+                                                  multi: false, minCount: 1, maxCount: 1))
+        let fields = [AskSchema.Field(key: "branch", label: "Branch", optional: false, input: text),
+                      AskSchema.Field(key: "n", label: "Replicas", optional: true, input: number),
+                      AskSchema.Field(key: "note", label: "Note", optional: true, input: text)]
+        XCTAssertEqual(AskForm.returnAction(from: "branch", fields: fields, valid: true), .focus("n"),
+                       "a complete form still moves on from an earlier field")
+        XCTAssertEqual(AskForm.returnAction(from: "n", fields: fields, valid: true), .focus("note"))
+        XCTAssertEqual(AskForm.returnAction(from: "note", fields: fields, valid: true), .send)
+        XCTAssertEqual(AskForm.returnAction(from: "note", fields: fields, valid: false), .dismiss)
+        let beforeChoice = [fields[0], AskSchema.Field(key: "env", label: "Env", optional: false, input: choice)]
+        XCTAssertEqual(AskForm.returnAction(from: "branch", fields: beforeChoice, valid: true), .dismiss,
+                       "a field before a choice never sends")
+    }
+
+    /// Compose: Cmd-Return sends and Esc reaches Cancel (which asks before discarding a draft).
+    func testComposeSendsOnCommandReturnAndCancelsOnEscape() throws {
+        let text = try source("ntfy/Views/Notifications/ComposeSheetView.swift")
+        XCTAssertTrue(text.contains(".keyboardShortcut(.return, modifiers: .command)"))
+        XCTAssertTrue(text.contains(".keyboardShortcut(.cancelAction)"))
+    }
+
+    /// Quick Look's title is the attachment's name, not the stored file's message-id prefix (every platform).
+    func testQuickLookTitleIsTheAttachmentName() throws {
+        let local = URL(fileURLWithPath: "/tmp/f1c813380fae-note.txt")
+        let attachment = MessageAttachment(name: "note.txt", type: "text/plain", size: 5, expires: nil,
+                                           url: "http://127.0.0.1/file/abc-note.txt")
+        XCTAssertEqual(NotificationRowView.quickLookTitle(localFileUrl: local, attachment: attachment), "note.txt")
+        XCTAssertEqual(NotificationRowView.quickLookTitle(localFileUrl: local, attachment: nil), "f1c813380fae-note.txt")
+        let row = try source("ntfy/Views/Notifications/NotificationRowView.swift")
+        XCTAssertTrue(row.contains("self.previewItemTitle = title"))
+        XCTAssertTrue(row.contains("QuickLookPreviewView(url: fileURL, title: quickLookTitle(localFileUrl: fileURL, attachment: attachment))"))
+        let inbox = try source("ntfy/Views/Notifications/InboxComponents.swift")
+        XCTAssertFalse(inbox.contains("AttachmentPreviewView(url: item.url)\n"), "the compact thumbnail passes its attachment too")
+    }
+
+    /// On a Mac, Quick Look opens in its own window, so it is presented without the sheet that stayed
+    /// empty behind it; on iPhone and iPad the sheet stays.
+    @MainActor
+    func testQuickLookOnAMacIsPresentedWithoutASheet() throws {
+        XCTAssertFalse(NotificationRowView.QuickLookPresenter.presentsWithoutSheet, "the simulator is not a Mac")
+        let local = URL(fileURLWithPath: "/tmp/f1c813380fae-note.txt")
+        XCTAssertNotNil(NotificationRowView.AttachmentPresentation.preview(url: local, attachment: nil))
+        let row = try source("ntfy/Views/Notifications/NotificationRowView.swift")
+        XCTAssertTrue(row.contains("static var presentsWithoutSheet: Bool { ProcessInfo.processInfo.isiOSAppOnMac }"))
+        XCTAssertTrue(row.contains("if QuickLookPresenter.presentsWithoutSheet,\n               case .quickLook = MarkdownAttachmentPolicy.route"))
+        let inbox = try source("ntfy/Views/Notifications/InboxComponents.swift")
+        for text in [row, inbox] {
+            XCTAssertFalse(text.contains("mode: .preview)"), "every preview goes through AttachmentPresentation.preview")
+        }
+        XCTAssertEqual(count("presentation = .preview(url: localFileUrl, attachment: attachment)", in: inbox), 2)
+    }
+
+    /// Cmd-F opens the Search tab, from a view's key command (the Mac has no Edit > Find menu).
+    func testCommandFOpensTheSearchTab() throws {
+        let main = try source("ntfy/Views/MainView.swift")
+        XCTAssertTrue(main.contains(".background(SearchShortcut(tab: $tab, focusRequested: $searchFocusRequested))"))
+        XCTAssertTrue(main.contains("tab = .search\n            focusRequested = true\n        }\n            .keyboardShortcut(\"f\", modifiers: .command)"))
+        XCTAssertEqual(count("SearchView(focusRequested: $searchFocusRequested)", in: main), 2)
+        let search = try source("ntfy/Views/Notifications/SearchView.swift")
+        XCTAssertTrue(search.contains(".modifier(SearchFieldFocusRequest(requested: $focusRequested))"))
+        XCTAssertTrue(search.contains(".searchFocused($focused)"), "the field takes focus, so typing searches")
+    }
+
+    /// A Mac has no lock screen: the notification request there says the Mac; iPhone keeps its copy.
+    func testPermissionCopySaysMacOnAMac() {
+        let base = "https://ntfy.example.test"
+        let one = SubscriptionPermissionCopy.message(baseUrl: base, topicURL: "\(base)/alerts", topicCount: 1, onMac: true)
+        let many = SubscriptionPermissionCopy.message(baseUrl: base, topicURL: "\(base)/alerts", topicCount: 2, onMac: true)
+        for text in [one, many] {
+            XCTAssertTrue(text.contains("on your Mac"), text)
+            XCTAssertFalse(text.contains("lock screen"), text)
+        }
+        let phone = SubscriptionPermissionCopy.message(baseUrl: base, topicURL: "\(base)/alerts", topicCount: 1, onMac: false)
+        XCTAssertTrue(phone.contains("lock screen"), phone)
+    }
+}

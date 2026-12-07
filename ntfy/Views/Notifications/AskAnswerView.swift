@@ -413,6 +413,9 @@ struct AskNumberField: View {
                         .focused($focused)
                         .multilineTextAlignment(.center)
                         .font(.title3.monospacedDigit())
+                        // Return sends a valid number, as Send does (a Mac or iPad keyboard).
+                        .submitLabel(.send)
+                        .onSubmit(submit)
                         .accessibilityIdentifier("ask-number")
                     if let unit = spec.unit { Text(unit).foregroundColor(.secondary) }
                 }
@@ -422,11 +425,15 @@ struct AskNumberField: View {
             if let range = rangeText {
                 Text(range).font(.footnote).foregroundColor(!text.isEmpty && !valid ? .red : .secondary)
             }
-            AskSendButton(title: String(localized: "Send"), phase: phase, enabled: valid) {
-                if let value { focused = false; send(value) }
-            }
-            .accessibilityIdentifier("ask-send")
+            AskSendButton(title: String(localized: "Send"), phase: phase, enabled: valid, action: submit)
+                .accessibilityIdentifier("ask-send")
         }
+    }
+
+    private func submit() {
+        guard valid, phase != .sending, phase != .sent, let value else { return }
+        focused = false
+        send(value)
     }
 
     /// Square, as tall as the field beside it.
@@ -568,8 +575,40 @@ struct AskForm: View {
     /// Only the dates the person picked: a date row starts empty, required or not.
     @State private var dates: [String: Date] = [:]
     @State private var picks: [String: String] = [:]
+    @FocusState private var focusedKey: String?
 
     private var answer: [String: AskAnswer] { Self.answer(fields: fields, texts: texts, dates: dates, picks: picks) }
+
+    enum ReturnAction: Equatable { case focus(String), send, dismiss }
+
+    /// What Return does in a field, as in Apple's forms: it moves to the next typed field, and only
+    /// the form's last field sends, once the form is complete. A field before a date or a choice
+    /// puts the keyboard away, so an answer never goes before the person has reached every field
+    /// (a sent answer can't be taken back, and the agent acts on it).
+    static func returnAction(from key: String, fields: [AskSchema.Field], valid: Bool) -> ReturnAction {
+        guard let index = fields.firstIndex(where: { $0.key == key }) else { return .dismiss }
+        if index == fields.count - 1 { return valid ? .send : .dismiss }
+        let next = fields[index + 1]
+        switch next.input {
+        case .text, .number: return .focus(next.key)
+        default: return .dismiss
+        }
+    }
+
+    static func submitLabel(for key: String, fields: [AskSchema.Field]) -> SubmitLabel {
+        fields.last?.key == key ? .send : .next
+    }
+
+    private func returnPressed(in key: String) {
+        switch Self.returnAction(from: key, fields: fields, valid: valid) {
+        case .focus(let next): focusedKey = next
+        case .send:
+            guard phase != .sending, phase != .sent else { return }
+            focusedKey = nil
+            send(answer)
+        case .dismiss: focusedKey = nil
+        }
+    }
 
     /// The form's answer from what was entered; a field left empty is absent, so a required one
     /// fails validation and Send stays off.
@@ -617,10 +656,17 @@ struct AskForm: View {
         case .text(let spec):
             // Like a typed text answer, a form's text is kept exactly as typed (ReplyField.verbatim).
             TextField(spec.placeholder ?? field.label, text: binding(field.key))
-                .disableAutocapitalization().disableAutocorrection(true).askFieldBox()
+                .disableAutocapitalization().disableAutocorrection(true)
+                .focused($focusedKey, equals: field.key)
+                .submitLabel(Self.submitLabel(for: field.key, fields: fields))
+                .onSubmit { returnPressed(in: field.key) }
+                .askFieldBox()
         case .number(let spec):
             HStack {
                 TextField(String(localized: "Number"), text: binding(field.key)).keyboardType(AskNumbers.keyboard(for: spec))
+                    .focused($focusedKey, equals: field.key)
+                    .submitLabel(Self.submitLabel(for: field.key, fields: fields))
+                    .onSubmit { returnPressed(in: field.key) }
                 if let unit = spec.unit { Text(unit).foregroundColor(.secondary).padding(.trailing, 14) }
             }
             .askFieldBox()
