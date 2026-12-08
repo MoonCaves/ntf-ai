@@ -15,7 +15,14 @@ import os.log
 /// select Debug -> Attach to Process by PID or Name, and select the extension. Don't forget to set a breakpoint, or you're not gonna have a good time.
 class NotificationService: UNNotificationServiceExtension {
     private let tag = "NotificationService"
-    private var store: Store?
+    /// Opened in `didReceive`, which can still be opening it when the deadline closure reads it on
+    /// another queue (Thread Sanitizer, 2026-12-07), so both go through `storeLock`.
+    private var store: Store? {
+        get { storeLock.lock(); defer { storeLock.unlock() }; return openedStore }
+        set { storeLock.lock(); defer { storeLock.unlock() }; openedStore = newValue }
+    }
+    private var openedStore: Store?
+    private let storeLock = NSLock()
     var makeStore: () -> Store = { Store.shared } // Test host can exercise an NSE-first disk migration.
     
     private let attempt = NotificationBestAttempt(UNMutableNotificationContent())
@@ -83,6 +90,7 @@ class NotificationService: UNNotificationServiceExtension {
         // The deadline, the one-shot gate, the fallback and the watchdog come first, before any store
         // work (review-130b #5): a slow store open can't delay the handoff past the system's limit.
         deadline = ExtensionDeadline(budget: processingBudget)
+        let due = DispatchTime.now() + processingBudget
         ExtensionHandoffGate.shared.requestStarted()
         self.deliveryGate = NotificationDeliveryGate { output in
             // After this the extension may be suspended at once: work still holding a shared lock
@@ -94,22 +102,27 @@ class NotificationService: UNNotificationServiceExtension {
                    output.sound == nil ? 0 : 1, output.interruptionLevel.rawValue)
             contentHandler(output)
         }
-        // At the deadline, hand off the best attempt ourselves, before iOS cuts the extension off;
-        // anything that lands later finds the one-shot gate closed.
-        let gate = deliveryGate
-        DispatchQueue.global().asyncAfter(deadline: .now() + processingBudget) { [weak self] in
-            guard let self, self.deliveryGate === gate, gate?.isPending == true else { return }
-            Log.w(self.tag, "Deadline reached; delivering the best attempt")
-            if let content = self.bestAttemptContent { self.deliver(content, expiring: true) }
-        }
         presentationMessage = nil
         presentationLock.lock(); processedIdentity = nil; expiryIsQuiet = false; claimToken = UUID().uuidString; presentationLock.unlock()
         alertClaim = nil
         self.bestAttemptContent = alertingFallback(request)
+        // At the deadline, hand off the best attempt ourselves, before iOS cuts the extension off;
+        // anything that lands later finds the one-shot gate closed. Due from entry, but started only
+        // once the fallback is in place: a deadline that came first handed iOS the empty placeholder,
+        // a silent notification with no text (CI on #130, 2026-12-07).
+        let gate = deliveryGate
+        DispatchQueue.global().asyncAfter(deadline: due) { [weak self] in
+            guard let self, self.deliveryGate === gate, gate?.isPending == true else { return }
+            Log.w(self.tag, "Deadline reached; delivering the best attempt")
+            if let content = self.bestAttemptContent { self.deliver(content, expiring: true) }
+        }
         NotificationResponseRelay.installInExtensionIfNeeded()
         NotificationExtensionLifetime.shared.requestStarted()
         if self.store == nil { self.store = makeStore() }
-        quietHours = QuietHours.load()
+        // The expiry path reads it under the lock; replacing it unlocked could free its `days` while
+        // that read copies them (Thread Sanitizer, 2026-12-07).
+        let loadedQuietHours = QuietHours.load()
+        presentationLock.lock(); quietHours = loadedQuietHours; presentationLock.unlock()
 
         if let bestAttemptContent = bestAttemptContent {
             let userInfo = bestAttemptContent.userInfo

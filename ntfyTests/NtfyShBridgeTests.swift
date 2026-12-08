@@ -10,14 +10,23 @@ import UserNotifications
 /// Answers every request from `reply` and records what was sent. No real network.
 private final class BridgeStubProtocol: URLProtocol {
     struct Sent { let request: URLRequest; let body: Data? }
-    static var sent: [Sent] = []
+    /// Written on the loading threads and read by the tests on the main thread, so behind `lock`.
+    static var sent: [Sent] {
+        get { lock.lock(); defer { lock.unlock() }; return recorded }
+        set { lock.lock(); defer { lock.unlock() }; recorded = newValue }
+    }
+    private static var recorded: [Sent] = []
+    private static let lock = NSLock()
     /// Requests get no answer until cancelled or `releaseHeld()`.
-    static var holdRequests = false
+    static var holdRequests: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return holding }
+        set { lock.lock(); defer { lock.unlock() }; holding = newValue }
+    }
+    private static var holding = false
     private static var held: [(BridgeStubProtocol, Thread)] = []
     /// Answers the held requests, each on the thread that loads it.
     static func releaseHeld() {
-        let waiting = held
-        held = []
+        lock.lock(); let waiting = held; held = []; lock.unlock()
         waiting.forEach { $0.0.perform(#selector(answer), on: $0.1, with: nil, waitUntilDone: false) }
     }
     static var reply: (URLRequest) -> Result<(Int, [String: String], String), URLError> = { request in
@@ -29,8 +38,12 @@ private final class BridgeStubProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        Self.sent.append(Sent(request: request, body: request.httpBody ?? Self.read(request.httpBodyStream)))
-        if Self.holdRequests { Self.held.append((self, Thread.current)); return }
+        let sent = Sent(request: request, body: request.httpBody ?? Self.read(request.httpBodyStream))
+        Self.lock.lock(); Self.recorded.append(sent)
+        let hold = Self.holding
+        if hold { Self.held.append((self, Thread.current)) }
+        Self.lock.unlock()
+        if hold { return }
         answer()
     }
     @objc private func answer() {
@@ -2099,6 +2112,36 @@ final class NotificationServiceExpiryTests: XCTestCase {
         XCTAssertNotNil(delivered.first?.sound)
         XCTAssertNotEqual(delivered.first?.interruptionLevel, .passive)
         withExtendedLifetime(service) {}
+    }
+
+    /// Red on 0e9f502 (CI on #130, 2026-12-07): the deadline timer was started before the alerting
+    /// fallback was installed, so a deadline that came first handed iOS the empty placeholder, a
+    /// silent notification with no text. A zero budget makes the timer race the install every time.
+    func testADeadlineBeforeTheFallbackIsInstalledStillDeliversTheMessage() {
+        for attempt in 0..<10 {
+            let store = Store(inMemory: true)
+            _ = store.saveSubscription(baseUrl: "https://zero-budget.example", topic: "door")
+            let service = NotificationService()
+            service.processingBudget = 0
+            let handed = DispatchSemaphore(value: 0)
+            service.makeStore = { _ = handed.wait(timeout: .now() + 30); return store }
+            let lock = NSLock()
+            var outputs: [UNNotificationContent] = []
+            let done = expectation(description: "didReceive returned")
+            DispatchQueue.global().async {
+                service.didReceive(self.request("zero_\(attempt)", baseUrl: "https://zero-budget.example", topic: "door", sound: false)) { output in
+                    lock.lock(); outputs.append(output); lock.unlock()
+                    handed.signal()
+                }
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 60)
+            lock.lock(); let delivered = outputs; lock.unlock()
+            XCTAssertEqual(delivered.count, 1, "attempt \(attempt)")
+            XCTAssertEqual(delivered.first?.body, "alive", "attempt \(attempt): the placeholder was delivered")
+            XCTAssertNotNil(delivered.first?.sound, "attempt \(attempt)")
+            withExtendedLifetime(service) {}
+        }
     }
 
     /// Fix after the 41a2a18 full run: an expiry while the alert lock is held (the extension's own
