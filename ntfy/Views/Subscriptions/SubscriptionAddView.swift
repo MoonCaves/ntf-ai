@@ -44,12 +44,14 @@ struct SubscriptionAddView: View {
         let url: String
     }
 
-    init(isShowing: Binding<Bool>, topicLink: TopicLink? = nil,
+    /// - Parameter newAgentTopic: opened to connect an agent, so a hard-to-guess name on the default
+    ///   server is filled in and Subscribe goes straight on to "Connect an agent".
+    init(isShowing: Binding<Bool>, topicLink: TopicLink? = nil, newAgentTopic: Bool = false,
          checkNotificationStatus: ((@escaping (UNAuthorizationStatus) -> Void) -> Void)? = nil) {
         self.topicLink = topicLink
         self.checkNotificationStatus = checkNotificationStatus
         _isShowing = isShowing
-        _topic = State(initialValue: topicLink?.topic ?? "")
+        _topic = State(initialValue: topicLink?.topic ?? (newAgentTopic ? TopicNameGenerator.random() : ""))
         _useAnother = State(initialValue: topicLink != nil)
         _baseUrl = State(initialValue: topicLink.map { HostedServer.publicURL($0.server) } ?? "")
     }
@@ -109,6 +111,16 @@ struct SubscriptionAddView: View {
             .submitLabel(SubscriptionAddReturn.topicField(useAnother: useAnother).label)
             .onSubmit {
                 if SubscriptionAddReturn.topicField(useAnother: useAnother) == .nextField { serverFieldFocused = true }
+            }
+            .onChange(of: topic) { text in
+                // Senders share the whole address; it was refused as an invalid topic name.
+                guard let link = SubscriptionAddServer.pastedAddress(text) else { return }
+                let server = HostedServer.publicURL(link.server)
+                let defaultServer = store.getDefaultBaseUrl()
+                topic = link.topic
+                useAnother = SubscriptionAddServer.selectedBaseUrl(useAnother: true, input: server, defaultBaseUrl: defaultServer)
+                    != SubscriptionAddServer.selectedBaseUrl(useAnother: false, input: "", defaultBaseUrl: defaultServer)
+                baseUrl = useAnother ? server : ""
             }
     }
 
@@ -384,9 +396,13 @@ struct SubscriptionAddView: View {
         let effectiveTopic = topic ?? sanitizedTopic
         let urls = topicURLs ?? [topicUrl(baseUrl: effectiveBaseUrl, topic: effectiveTopic)]
         guard let url = urls.first, let expectedGeneration = generation ?? session.activeGeneration() else { return }
-        // One topic named here goes on to "Connect an agent". Topics picked from an account, or
-        // arriving by a shared link or QR code, were made elsewhere and already have their senders.
-        let typedHere = topicURLs == nil && topicLink == nil && scannedLink == nil
+        // One topic named here, on the app's default server, goes on to "Connect an agent". Topics picked
+        // from an account, arriving by a shared link or QR code, or named on another server were made
+        // elsewhere and already have their senders; their menu still offers Connect an agent. Two people
+        // subscribing to an existing ntfy.sh topic read the step as unfinished setup (persona review, 2026-12-07).
+        let onDefaultServer = effectiveBaseUrl
+            == SubscriptionAddServer.selectedBaseUrl(useAnother: false, input: "", defaultBaseUrl: store.getDefaultBaseUrl())
+        let typedHere = topicURLs == nil && topicLink == nil && scannedLink == nil && onDefaultServer
         let step = typedHere ? ConnectStep(baseUrl: effectiveBaseUrl, topic: effectiveTopic, url: url) : nil
         // Pop the account picker before replacing the root with the permission primer.
         showAccountTopics = false
@@ -633,6 +649,26 @@ enum SubscriptionAddServer {
 
     static func placeholder(defaultBaseUrl: String) -> String {
         String(localized: "Blank uses \(HostedServer.publicURL(normalizeBaseUrl(defaultBaseUrl)))")
+    }
+
+    /// A whole topic address typed or pasted into the topic field (`ntfy.sh/alerts`,
+    /// `https://example.com/alerts`), split into server and topic as a scanned QR code is. A plain
+    /// topic name is never an address.
+    static func pastedAddress(_ text: String) -> TopicLink? {
+        var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isValidTopicName(text) else { return nil }
+        // A subscribe or publish URL copied from a script (`ntfy.sh/alerts/json?poll=1`) ends in an
+        // endpoint, not the topic; read on, a self-hosted one would make the topic a path prefix.
+        if let endpoint = text.range(of: #"/(json|sse|raw|ws|publish|send|trigger|auth)/?(\?.*)?$"#, options: .regularExpression) {
+            let address = text[..<endpoint.lowerBound]
+            if address.components(separatedBy: "://").last?.contains("/") == true { text = String(address) }
+        }
+        if !text.contains("://") {
+            // Without a scheme, only a host with a dot or a port reads as a server.
+            let host = text.prefix { $0 != "/" }
+            guard host.contains(".") || host.contains(":") else { return nil }
+        }
+        return TopicLink(scanned: text)
     }
 }
 

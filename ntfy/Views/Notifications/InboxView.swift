@@ -16,6 +16,7 @@ struct InboxView: View {
     @State private var opened: OpenedMessage?
     @State private var showAllWaiting = false
     @State private var showingAdd = false
+    @State private var addingAgentTopic = false
     @State private var showCopied = false
     @ObservedObject private var fold = SectionFold.shared
     @ObservedObject private var deliveryHealth = DeliveryHealthMonitor.shared
@@ -44,8 +45,9 @@ struct InboxView: View {
                 )
         }
         .navigationViewStyle(StackNavigationViewStyle())
-        .sheet(isPresented: $showingAdd) {
-            SubscriptionAddView(isShowing: $showingAdd)
+        .sheet(isPresented: $showingAdd) { [addingAgentTopic] in
+            // The capture list makes body read the flag; read only in here, the sheet got its old value.
+            SubscriptionAddView(isShowing: $showingAdd, newAgentTopic: addingAgentTopic)
         }
     }
 
@@ -56,7 +58,11 @@ struct InboxView: View {
                                 title: String(localized: "No agents yet"),
                                 message: String(localized: "Connect an agent and its messages and questions show up here."),
                                 actionTitle: String(localized: "Connect your first agent"),
-                                actionIdentifier: "inbox-connect-first") { showingAdd = true }
+                                actionIdentifier: "inbox-connect-first",
+                                action: { addingAgentTopic = true; showingAdd = true },
+                                secondaryTitle: String(localized: "Add an existing topic"),
+                                secondaryIdentifier: "inbox-add-existing",
+                                secondaryAction: { addingAgentTopic = false; showingAdd = true })
             } else if let unreachable = InboxUnreachable.title(subscriptions.subscriptions, health: deliveryHealth.topics) {
                 InboxEmptyState(symbol: "wifi.exclamationmark", title: unreachable, message: InboxUnreachable.detail)
                     .refreshable {

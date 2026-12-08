@@ -23,6 +23,7 @@ struct SubscriptionListView: View {
     @ObservedObject private var waiting = WaitingObservable.shared
     @AppStorage(TopicServerAddressPolicy.preferenceKey) private var showServerAddresses = TopicServerAddressPolicy.defaultValue
     @State private var showingAddDialog = false
+    @State private var addingAgentTopic = false
     @State private var handledTopicLink = false
     @State private var openedSubscription: Subscription?
     
@@ -95,6 +96,7 @@ struct SubscriptionListView: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
+                    addingAgentTopic = false
                     self.showingAddDialog = true
                 } label: {
                     Image(systemName: "plus")
@@ -108,12 +110,17 @@ struct SubscriptionListView: View {
                                 title: String(localized: "No topics yet"),
                                 message: String(localized: "Each agent sends to a topic. Add one and connect your agent to it."),
                                 actionTitle: String(localized: "Connect your first agent"),
-                                actionIdentifier: "empty-create-topic") { showingAddDialog = true }
+                                actionIdentifier: "empty-create-topic",
+                                action: { addingAgentTopic = true; showingAddDialog = true },
+                                secondaryTitle: String(localized: "Add an existing topic"),
+                                secondaryIdentifier: "empty-add-existing",
+                                secondaryAction: { addingAgentTopic = false; showingAddDialog = true })
             }
         })
         .overlay(MarkAllReadUndoSlot())
-        .sheet(isPresented: $showingAddDialog) {
-            SubscriptionAddView(isShowing: $showingAddDialog, topicLink: addTopicLink)
+        .sheet(isPresented: $showingAddDialog) { [addingAgentTopic] in
+            // The capture list makes body read the flag; read only in here, the sheet got its old value.
+            SubscriptionAddView(isShowing: $showingAddDialog, topicLink: addTopicLink, newAgentTopic: addingAgentTopic)
         }
         .onAppear {
             if let linkRoute, !handledTopicLink {
