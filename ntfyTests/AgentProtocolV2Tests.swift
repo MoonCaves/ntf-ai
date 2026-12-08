@@ -537,6 +537,7 @@ final class ApprovalExpiryRegressionTests: XCTestCase {
         store.reminderLog = ReminderLog(defaults: shared)
         store.reminderDefaults = shared
         store.reminderClock = { [unowned self] in self.clock }
+        store.ingestClock = { [unowned self] in self.clock }
         store.notificationRemover = { _ in }
         subscription = store.saveSubscription(baseUrl: "https://agents.example", topic: "approvals")
     }
@@ -854,10 +855,12 @@ final class AckLogPersistenceTests: XCTestCase {
                     tags: ["agent"], actions: [approve], sequenceID: "q1")
         ], withSubscription: sub)
 
-        // Inject an unsaved invalid Notification row so context.save() throws.
-        let invalid = ntfy.Notification(context: store.context)
-        invalid.id = "invalid-row"
-        invalid.priority = 99
+        // Inject an unsaved invalid Notification row so the poll save throws.
+        store.pollContextFaultForTesting = { context in
+            let invalid = ntfy.Notification(context: context)
+            invalid.id = "invalid-row"
+            invalid.priority = 99
+        }
 
         let poll = try XCTUnwrap(store.pollRequest(for: sub))
         let ack = Message(id: "ack-1", time: 1_800_000_005, event: "message", topic: "ops",
@@ -960,6 +963,7 @@ final class ReminderLogPersistenceTests: XCTestCase {
         store.reminderLog = ReminderLog(defaults: defaults)
         store.reminderDefaults = defaults
         store.reminderClock = { now }
+        store.ingestClock = { now }
         store.notificationRemover = { _ in }
 
         let sub = store.saveSubscription(baseUrl: "https://agents.example", topic: "ops")
@@ -1019,6 +1023,7 @@ final class ReminderLogPersistenceTests: XCTestCase {
         store.reminderLog = ReminderLog(defaults: defaults)
         store.reminderDefaults = defaults
         store.reminderClock = { now }
+        store.ingestClock = { now }
         store.notificationRemover = { _ in }
 
         let sub = store.saveSubscription(baseUrl: "https://agents.example", topic: "ops")
@@ -1029,9 +1034,11 @@ final class ReminderLogPersistenceTests: XCTestCase {
                     tags: ["agent"], actions: [approve], sequenceID: "q1")
         ], withSubscription: sub)
 
-        let invalid = ntfy.Notification(context: store.context)
-        invalid.id = "invalid-rem-row"
-        invalid.priority = 99
+        store.pollContextFaultForTesting = { context in
+            let invalid = ntfy.Notification(context: context)
+            invalid.id = "invalid-rem-row"
+            invalid.priority = 99
+        }
 
         now = Date(timeIntervalSince1970: 1_800_000_600)
         let poll = try XCTUnwrap(store.pollRequest(for: sub))
@@ -1229,6 +1236,7 @@ final class DeferredLogWriteTests: XCTestCase {
         store.reminderLog = ReminderLog(directory: dir, legacyDefaults: defaults)
         store.reminderDefaults = defaults
         store.reminderClock = now
+        store.ingestClock = now
         store.notificationRemover = { _ in }
         return store
     }
