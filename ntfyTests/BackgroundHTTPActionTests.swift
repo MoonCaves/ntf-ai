@@ -491,8 +491,7 @@ final class BackgroundHTTPActionTests: XCTestCase {
         wait(for: [req1], timeout: 5)
         server.respond(status: 200)
         wait(for: [done1], timeout: 5)
-        XCTAssertEqual(results.count, 1)
-        XCTAssertEqual(results.first?.0, true)
+        XCTAssertTrue(results.isEmpty, "A successful POST should finish quietly")
 
         // Wait past repeatTapWindow (2s), then press again and fail (500).
         let pause = expectation(description: "wait past repeatTapWindow")
@@ -507,7 +506,7 @@ final class BackgroundHTTPActionTests: XCTestCase {
         server.respond(status: 500)
         wait(for: [done2], timeout: 5)
 
-        XCTAssertEqual(results.count, 2, "repeatable HTTP button must report a later failure instead of suppressing it for 10 minutes")
+        XCTAssertEqual(results.count, 1, "repeatable HTTP button must report a later failure instead of suppressing it for 10 minutes")
         XCTAssertEqual(results.last?.0, false)
     }
 

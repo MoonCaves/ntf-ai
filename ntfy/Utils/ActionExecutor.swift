@@ -311,7 +311,7 @@ struct ActionExecutor {
                 Log.d(self.tag, "HTTP \(method) action succeeded", response)
                 recordOutcome(actionId: action.id, success: true, repeatable: repeatable)
                 report(true)
-                notifyActionResult(action, success: true, detail: nil, completion: completion)
+                completion()
             case .failure(let reason):
                 Log.e(self.tag, "HTTP \(method) action failed: \(reason)")
                 report(false)
